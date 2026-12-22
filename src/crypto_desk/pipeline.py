@@ -1,4 +1,4 @@
-"""Daily research pipeline and UTC scheduler."""
+"""Daily research pipeline, UTC scheduler, and continuous paper loop."""
 
 from __future__ import annotations
 
@@ -12,11 +12,77 @@ from .data.market import fetch_market_snapshot
 from .db import Database
 from .news.service import ingest_news
 from .notify.telegram import TelegramNotifier, format_report_notification
+from .notify.telegram import TelegramNotifierFast
 from .paper.trader import PaperTrader
 from .reports.daily import generate_daily_report
 from .research import run_research
 from .risk.policy import RiskPolicy
 from .utils import iso_utc, utc_now_ms
+from .strategies.registry import list_strategies
+
+
+def run_paper_loop(
+    settings,
+    db,
+    *,
+    symbols: tuple[str, ...] | None = None,
+    refresh_days: int = 3,
+    interval: float = 300.0,
+    max_runs: int = 0,
+    run_once: bool = False,
+    skip_fetch: bool = False,
+    notifier=None,
+    progress=None,
+) -> None:
+    """Continuous paper-trading loop against public quotes.
+
+    The loop ignores WAL-writer and scheduler locks and runs on its own timing.
+    It fetches a short fresh window of public candles, refreshes signals, and runs
+    one paper step per cycle with realistic simulated fills. It keeps running even
+    if a single cycle fails.
+    """
+    log = progress or (lambda _m: None)
+    policy = RiskPolicy()
+    if notifier is None:
+        notifier = TelegramNotifierFast(db)
+    symbols_tuple = tuple(symbols or settings.symbols)
+    positions = set(symbols_tuple)
+    included_ml = bool(getattr(settings, "include_ml", False))
+    log(f"paper loop: symbols={', '.join(symbols_tuple)} refresh={refresh_days}d interval={interval}s ml={bool(included_ml)}")
+    remaining = max(1, max_runs) if max_runs else 0
+    try:
+        while remaining != 0:
+            if not skip_fetch:
+                try:
+                    _ = fetch_market_snapshot(
+                        settings, db, symbols=positions or symbols_tuple,
+                        days=refresh_days, funding_days=refresh_days, include_tickers=False,
+                        include_funding=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log(f"paper loop refresh warning: {type(exc).__name__}: {exc}")
+            trader = PaperTrader(settings, db, policy=policy, notifier=notifier)
+            try:
+                summary = trader.step(symbols=symbols_tuple)
+                log(
+                    f"paper loop @ {iso_utc(summary['ts'])}: status={summary['status']} "
+                    f"equity={summary.get('equity')} fills={len(summary.get('fills', []))} "
+                    f"positions={len(summary.get('positions', {}))} halted={summary.get('halted')}"
+                )
+                for err in summary.get("errors", []):
+                    log(f"paper loop step error {err.get('symbol')}: {err.get('error')}")
+            except Exception as exc:  # noqa: BLE001
+                log(f"paper loop step failed: {type(exc).__name__}: {exc}")
+            finally:
+                trader.close()
+
+            if not remaining:
+                break
+            remaining -= 1
+            if remaining:
+                time.sleep(max(1.0, float(interval)))
+    except KeyboardInterrupt:
+        log("paper loop stopped by user")
 
 
 def next_run_utc_ms(now_ms: int, at_utc: str = "06:00") -> int:
@@ -182,14 +248,7 @@ def daily_research_pipeline(
     return summary
 
 
-def run_scheduler(
-    settings: Settings,
-    db: Database,
-    *,
-    at_utc: str = "06:00",
-    run_now: bool = False,
-    **pipeline_kwargs: Any,
-) -> None:
+def run_scheduler(settings: Settings, db: Database, *, at_utc: str = "06:00", run_now: bool = False, **pipeline_kwargs: Any) -> None:
     """Blocking daily scheduler. Use Ctrl+C to stop. Designed for a persistent local process."""
     next_run_utc_ms(utc_now_ms(), at_utc)  # validate input early
     if run_now:
@@ -206,3 +265,12 @@ def run_scheduler(
             daily_research_pipeline(settings, db, progress=print, **pipeline_kwargs)
         except Exception as exc:  # noqa: BLE001 - keep scheduler alive
             print(f"scheduled run failed: {type(exc).__name__}: {exc}", flush=True)
+
+
+def run_continuous(settings, db, *, interval: float = 300.0, refresh_days: int = 3, run_once: bool = False, notifier=None, progress=None):
+    """Idempotent wrapper used by the serve command so the container can be restarted."""
+    return run_paper_loop(
+        settings, db, interval=interval, refresh_days=refresh_days,
+        max_runs=0 if not run_once else 1, run_once=run_once,
+        skip_fetch=False, notifier=notifier, progress=progress,
+    )

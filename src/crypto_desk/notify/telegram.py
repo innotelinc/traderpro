@@ -151,3 +151,18 @@ def format_report_notification(
         marker = "\n...[truncated; open the saved report for all sections]"
         body = body[: max(0, budget - len(marker))].rstrip() + marker
     return header + body + footer
+
+
+class TelegramNotifierFast:
+    """Wrapper used only by the continuous paper loop."""
+
+    def __init__(self, db: Database, *, token: str | None = None, chat_id: str | None = None, timeout: float = 10.0, transport: Transport | None = None) -> None:
+        self._notifier = TelegramNotifier(db, token=token, chat_id=chat_id, timeout=timeout, transport=transport)
+
+    @property
+    def configured(self) -> bool:
+        return self._notifier.configured
+
+    def send(self, *, event_type: str, message: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._notifier.send(event_type=event_type, message=message, meta=meta)
+
