@@ -13,7 +13,7 @@ from .ml import ML_TEMPLATE_FIXED, ML_TEMPLATE_GRIDS
 from .specs import ML_TEMPLATE, StrategySpec, is_ml_template
 from .templates import TEMPLATE_FIXED, TEMPLATE_GRIDS, describe_template
 
-CODE_VERSION = "0.1.0"
+CODE_VERSION = "0.2.0"
 
 
 def all_template_grids() -> dict[str, Any]:

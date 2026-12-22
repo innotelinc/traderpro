@@ -8,8 +8,9 @@ backtests them with realistic costs and no look-ahead; validates them on an unto
 with an independent simulator; controls risk in a separate module; runs a **simulated**
 paper-trading account; sends Telegram notifications (or records dry-run messages locally); and
 writes an automated daily Markdown report. An optional machine-learning signal generator
-(L2 logistic regression) trains causally on the training window only and must pass the same
-holdout gates and paper-trading eligibility rules; the rule templates remain the baseline.
+(cost-aware L2 logistic regression) trains causally on the training window only and must pass
+the same holdout gates and paper-trading eligibility rules; the rule templates remain the
+baseline.
 
 **Safety:** it never reads exchange API keys, never accesses funded accounts, and never sends
 real orders. Only `src/crypto_desk/safety.py` imports `ccxt` and it exposes public read methods
@@ -73,9 +74,16 @@ Global options: `desk --data-dir PATH --report-dir PATH <command>`. Environment 
 ## Optional machine-learning signals
 
 The default candidate grid stays the 52 rule baseline candidates. Add `--include-ml` to
-`strategies generate`, `research run`, `daily`, `schedule`, or `serve` to add 4 optional
-`ml_logistic` candidates (L2 logistic regression on causal features; NumPy only).
+`strategies generate`, `research run`, `daily`, `schedule`, or `serve` to add 1 optional
+`ml_logistic` candidate: cost-aware L2 logistic regression on 23 causal features (NumPy
+only, L2 penalty 10). It predicts whether the forward 12-bar return from the next open
+clears a 50 bps cost hurdle (fees, slippage, impact, plus a small buffer), enters when the
+probability is at least 0.50, and holds for 12 bars to match the label horizon.
 
+- Cost-aware label: the label is 1 only when the forward return exceeds the round-trip
+  cost hurdle. Hourly direction labels and per-bar exits churned against costs.
+- Horizon-aligned holding: a signal holds for the label horizon instead of re-checking
+  every hour, so turnover matches the predicted move.
 - Training screen: walk-forward refits on strictly earlier training rows only.
 - Holdout: one model is fitted on the training window only (labels that would end past the
 train boundary are excluded), scored on the untouched holdout, and stored in `ml_models`.
@@ -84,6 +92,9 @@ train boundary are excluded), scored on the untouched holdout, and stored in `ml
   or stale artifacts block orders.
 - Comparison: when ML is enabled, the best eligible rule candidate and the best eligible ML
   candidate are each validated on the same holdout split; the report shows a Family column.
+- Holdout reuse: each validation scores its chronological holdout once, but changing the
+  model after seeing earlier holdout results reuses the same historical split. Treat such
+  results as research evidence, not a fresh out-of-sample test.
 
 ## Deployment
 

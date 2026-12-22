@@ -103,11 +103,14 @@ def describe_template(spec: StrategySpec) -> str:
             f"Exit when sentiment turns negative or close falls below SMA({p['trend_window']})."
         )
     if spec.template == "ml_logistic":
+        hurdle = float(p.get("cost_hurdle_bps", 50.0))
+        hold = int(p.get("hold_bars", p["horizon"]))
         return (
-            f"L2 logistic regression on causal features predicts a positive {p['horizon']}-bar return; "
-            f"long when predicted probability >= {p['prob_threshold']}. "
-            f"Training screen uses walk-forward refits every {p.get('refit_every_bars', 48)} bars; "
-            "holdout and paper use one model fitted on the training window only."
+            f"Cost-aware L2 logistic regression on causal features predicts whether the next "
+            f"{p['horizon']}-bar return exceeds a {hurdle:g} bps round-trip cost hurdle; long when "
+            f"predicted probability >= {p['prob_threshold']}, then hold {hold} bars to match the label "
+            f"horizon. Training screen uses walk-forward refits every {p.get('refit_every_bars', 48)} "
+            "bars; holdout and paper use one model fitted on the training window only."
         )
     raise ValueError(f"Unknown strategy template: {spec.template!r}")
 

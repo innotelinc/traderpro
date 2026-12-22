@@ -20,18 +20,24 @@ from crypto_desk.strategies.generator import build_candidates, generate_and_regi
 from crypto_desk.strategies.ml import (
     CODE_VERSION,
     ML_FEATURES,
+    ML_TEMPLATE_FIXED,
     fit_ml_model,
     holdout_signals,
     load_ml_model,
     ml_feature_frame,
     predict_ml_signals,
+    probabilities_to_target,
     save_ml_model,
     train_signals,
 )
 from crypto_desk.strategies.registry import get_spec
 from crypto_desk.strategies.specs import ML_TEMPLATE, StrategySpec, strategy_family
 from crypto_desk.utils import json_dumps, new_id, utc_now_ms
-from crypto_desk.validation.validator import VALIDATION_COLUMNS, validate_strategy
+from crypto_desk.validation.validator import (
+    VALIDATION_COLUMNS,
+    _refresh_strategy_status,
+    validate_strategy,
+)
 
 H = 3_600_000
 BASE = 1_790_000_000_000
@@ -69,11 +75,9 @@ def synthetic_inputs(n=1000, seed=21):
     return candles, funding, buckets
 
 
-def _ml_spec(*, horizon=4, threshold=0.55) -> StrategySpec:
-    fixed = {
-        "horizon": horizon, "prob_threshold": threshold, "l2": 1.0,
-        "min_train_bars": 300, "refit_every_bars": 48, "max_iter": 25, "feature_warmup_bars": 200,
-    }
+def _ml_spec(*, horizon=12, threshold=0.50) -> StrategySpec:
+    fixed = dict(ML_TEMPLATE_FIXED[ML_TEMPLATE])
+    fixed.update({"horizon": horizon, "prob_threshold": threshold})
     return StrategySpec(ML_TEMPLATE, fixed)
 
 
@@ -81,19 +85,21 @@ def test_ml_candidates_are_optional_and_rules_remain_baseline():
     rules = build_candidates(seed=42)
     with_ml = build_candidates(seed=42, include_ml=True)
     assert len(rules) == 52 and all(strategy_family(s.template) == "rule" for s in rules)
-    assert len(with_ml) == 56
+    assert len(with_ml) == 53
     ml = [s for s in with_ml if s.template == ML_TEMPLATE]
-    assert len(ml) == 4
+    assert len(ml) == 1
     assert all(strategy_family(s.template) == "ml" for s in ml)
-    assert {s.params["horizon"] for s in ml} == {4, 12}
-    assert {s.params["prob_threshold"] for s in ml} == {0.55, 0.60}
-    assert all(int(s.params["l2"]) == 1 and int(s.params["min_train_bars"]) == 300 for s in ml)
+    assert {s.params["horizon"] for s in ml} == {12}
+    assert {s.params["prob_threshold"] for s in ml} == {0.50}
+    assert all(float(s.params["l2"]) == 10.0 for s in ml)
+    assert all(float(s.params["cost_hurdle_bps"]) == 50.0 for s in ml)
+    assert all(int(s.params["min_train_bars"]) == 300 for s in ml)
     rule_ids = {s.strategy_id for s in rules}
-    assert len(rule_ids | {s.strategy_id for s in ml}) == 56
+    assert len(rule_ids | {s.strategy_id for s in ml}) == 53
     explicit = build_candidates(templates=[ML_TEMPLATE], seed=42)
-    assert len(explicit) == 4
+    assert len(explicit) == 1
     mixed = build_candidates(templates=["ma_cross"], include_ml=True, seed=42)
-    assert len(mixed) == 16
+    assert len(mixed) == 13
 
 
 def test_ml_feature_frame_is_causal_on_prefix():
@@ -128,6 +134,12 @@ def test_ml_train_signals_prefix_invariant_and_future_mutation_safe():
     assert np.array_equal(altered_sig.iloc[:k].to_numpy(), full_sig.iloc[:k].to_numpy())
 
 
+def test_probabilities_to_target_holds_for_horizon_without_churn():
+    proba = np.array([0.1, 0.9, 0.95, 0.2, 0.2, 0.9, 0.1, 0.1, 0.1, 0.1, 0.1])
+    target = probabilities_to_target(proba, 0.5, 3)
+    assert target.tolist() == [0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+
+
 def test_ml_holdout_fits_only_on_train_and_is_frozen_before_holdout():
     candles, funding, buckets = synthetic_inputs(900)
     features = build_features(candles, timeframe="1h", funding=funding, sentiment_buckets=buckets)
@@ -141,14 +153,16 @@ def test_ml_holdout_fits_only_on_train_and_is_frozen_before_holdout():
     assert model.trained_end_ts <= int(train["ts"].iloc[-1])
     assert model.n_train_bars == len(train)
     # Labels must end before the fit boundary: last training row has no label.
-    assert model.hyperparams["horizon"] == 4
+    assert model.hyperparams["horizon"] == 12
+    assert model.hyperparams["hold_bars"] == 12
+    assert model.hyperparams["cost_hurdle_bps"] == 50.0
 
     sig_a, model_a = holdout_signals(train, holdout, spec)
     sig_b, model_b = holdout_signals(train, holdout, spec)
     assert model_a == model_b == model
     assert sig_a.equals(sig_b)
     assert len(sig_a) == len(holdout)
-    expected = predict_ml_signals(holdout, model, 0.55)
+    expected = predict_ml_signals(holdout, model, 0.50)
     assert sig_a.equals(expected)
 
     # Changing the holdout rows cannot change the fitted model (it never sees them).
@@ -164,14 +178,11 @@ def test_ml_validator_stores_artifact_and_uses_same_gates_as_rules(db):
     candles, funding, buckets = synthetic_inputs(900)
     features = build_features(candles, timeframe="1h", funding=funding, sentiment_buckets=buckets)
     gen_ml = generate_and_register(settings, db, templates=[ML_TEMPLATE], seed=1)
-    ml_spec = next(
-        s for s in build_candidates(templates=[ML_TEMPLATE], seed=1)
-        if s.params["horizon"] == 4 and s.params["prob_threshold"] == 0.55
-    )
+    ml_spec = build_candidates(templates=[ML_TEMPLATE], seed=1)[0]
     assert ml_spec.strategy_id in gen_ml["strategy_ids"]
     ml_result = validate_strategy(
         db, frame=features, spec=ml_spec, symbol="BTC/USDT", exchange="okx", timeframe="1h",
-        vconfig=settings.validation, n_candidates=4,
+        vconfig=settings.validation, n_candidates=1,
         selection={"mode": "train_select_family", "family": "ml", "selected_strategy_id": ml_spec.strategy_id},
     )
     rule_spec = next(s for s in build_candidates(templates=["ma_cross"], seed=1))
@@ -204,6 +215,8 @@ def test_ml_validator_stores_artifact_and_uses_same_gates_as_rules(db):
     assert metrics["ml_model_id"] == model_id
     assert metrics["ml"]["trained_end_ts"] == int(row["trained_end_ts"])
     assert "coefficients" in metrics["ml"]
+    assert metrics["ml"]["hyperparams"]["cost_hurdle_bps"] == 50.0
+    assert metrics["ml"]["hyperparams"]["hold_bars"] == 12
     assert metrics["ml_error"] is None
 
     status = db.scalar("SELECT status FROM strategies WHERE strategy_id = ?", [ml_spec.strategy_id])
@@ -231,8 +244,8 @@ def test_ml_research_keeps_rule_baseline_and_validates_both_families(tmp_path, d
         settings, db, symbols=("BTC/USDT",), templates=["ma_cross", ML_TEMPLATE], seed=7, include_ml=True
     )
     assert result["include_ml"] is True
-    assert result["summary"]["n_candidates"] == 16
-    assert result["generation"]["templates"] == {"ma_cross": 12, ML_TEMPLATE: 4}
+    assert result["summary"]["n_candidates"] == 13
+    assert result["generation"]["templates"] == {"ma_cross": 12, ML_TEMPLATE: 1}
     families = [v["family"] for v in result["validations"]]
     assert len(families) == 2 and set(families) == {"rule", "ml"}
     assert set(result["symbols"]["BTC/USDT"]["families"]) == {"rule", "ml"}
@@ -246,9 +259,9 @@ def test_ml_research_keeps_rule_baseline_and_validates_both_families(tmp_path, d
             assert v["ml_model_id"] is not None
     # Every train simulation is recorded, and ML training config declares walk-forward mode.
     train_exps = db.query("SELECT * FROM experiments WHERE kind = 'train_selection'").to_dict(orient="records")
-    assert len(train_exps) == 16
+    assert len(train_exps) == 13
     ml_cfgs = [json.loads(e["config_json"]) for e in train_exps if json.loads(e["config_json"]).get("family") == "ml"]
-    assert len(ml_cfgs) == 4
+    assert len(ml_cfgs) == 1
     assert all(c["signal_mode"] == "walk_forward_train_only" for c in ml_cfgs)
 
     report = generate_daily_report(settings, db)
@@ -292,10 +305,7 @@ def _ml_paper_setup(tmp_path, db):
     db.upsert_df("candles", raw[CANDLE_COLUMNS], CANDLE_COLUMNS)
     frame = load_feature_frame(db, settings, symbol="BTC/USDT")
     gen = generate_and_register(settings, db, templates=[ML_TEMPLATE], seed=3)
-    spec = next(
-        s for s in build_candidates(templates=[ML_TEMPLATE], seed=3)
-        if s.params["horizon"] == 4 and s.params["prob_threshold"] == 0.55
-    )
+    spec = _ml_spec()
     assert spec.strategy_id in gen["strategy_ids"]
     split_idx = 630
     split_ts = int(frame["ts"].iloc[split_idx])
@@ -312,7 +322,7 @@ def _ml_paper_setup(tmp_path, db):
             "strategy_id": spec.strategy_id, "symbol": "BTC/USDT", "exchange": "okx",
             "timeframe": "1h", "split_ts": split_ts, "train_start_ts": int(frame["ts"].iloc[0]),
             "train_end_ts": int(frame["ts"].iloc[split_idx - 1]), "holdout_start_ts": split_ts,
-            "holdout_end_ts": int(frame["ts"].iloc[-1]), "n_candidates": 4, "passed": True,
+            "holdout_end_ts": int(frame["ts"].iloc[-1]), "n_candidates": 1, "passed": True,
             "gates_json": json_dumps([{"name": "min_oos_trades", "passed": True}]),
             "metrics_json": json_dumps({"holdout": {"sharpe": 1.5}, "ml_model_id": model_id}),
             "selection_json": "{}", "created_at": utc_now_ms(),
@@ -410,11 +420,34 @@ def test_ml_paper_blocks_tampered_or_unbound_ml_artifact(tmp_path, db):
     assert "missing or mismatched ML model artifact" in detail["error"]
     assert malformed["fills"] == [] and malformed["orders"] == []
 
-    # A validation without a model id must not fall back to an older stored artifact.
+    # Hyperparameters that do not match the selected strategy are rejected.
     db.execute(
         "UPDATE ml_models SET weights_json = ? WHERE model_id = ?",
         [original["weights_json"], model_id],
     )
+    for key, bad_value in (
+        ("cost_hurdle_bps", 500.0),
+        ("hold_bars", 1),
+        ("l2", 1.0),
+        ("label_rule", "close[i+horizon] > open[i+1]"),
+    ):
+        hyper = json.loads(original["hyperparams_json"])
+        hyper[key] = bad_value
+        db.execute(
+            "UPDATE ml_models SET hyperparams_json = ? WHERE model_id = ?",
+            [json.dumps(hyper), model_id],
+        )
+        hyper_blocked = PaperTrader(settings, db, market_client=client).step(now_ms=now0)
+        detail = hyper_blocked["signals"]["BTC/USDT"]
+        assert detail["signal"] == 0.0, key
+        assert "missing or mismatched ML model artifact" in detail["error"], key
+        assert hyper_blocked["fills"] == [] and hyper_blocked["orders"] == [], key
+    db.execute(
+        "UPDATE ml_models SET hyperparams_json = ? WHERE model_id = ?",
+        [original["hyperparams_json"], model_id],
+    )
+
+    # A validation without a model id must not fall back to an older stored artifact.
     val_row = db.query("SELECT * FROM validations WHERE validation_id = ?", [validation_id]).iloc[0]
     metrics = json.loads(val_row["metrics_json"])
     metrics["ml_model_id"] = None
@@ -427,6 +460,40 @@ def test_ml_paper_blocks_tampered_or_unbound_ml_artifact(tmp_path, db):
     assert detail["signal"] == 0.0
     assert "missing or mismatched ML model artifact" in detail["error"]
     assert unbound["fills"] == [] and unbound["orders"] == []
+
+
+def test_shared_strategy_keeps_passing_symbol_eligible_when_other_symbol_fails(db):
+    gen = generate_and_register(Settings(), db, templates=[ML_TEMPLATE], seed=3)
+    spec = _ml_spec()
+    assert spec.strategy_id in gen["strategy_ids"]
+    base = {
+        "exchange": "okx", "timeframe": "1h", "split_ts": 2, "train_start_ts": 0,
+        "train_end_ts": 1, "holdout_start_ts": 2, "holdout_end_ts": 3, "n_candidates": 1,
+        "gates_json": "[]", "metrics_json": json_dumps({"holdout": {"sharpe": 1.5}}),
+        "selection_json": "{}", "strategy_id": spec.strategy_id,
+    }
+    rows = [
+        {
+            **base, "validation_id": new_id("val"), "experiment_id": new_id("exp"),
+            "symbol": "BTC/USDT", "passed": True, "created_at": 10,
+        },
+        {
+            **base, "validation_id": new_id("val"), "experiment_id": new_id("exp"),
+            "symbol": "SOL/USDT", "passed": False, "created_at": 20,
+        },
+    ]
+    db.insert_rows("validations", VALIDATION_COLUMNS, rows)
+    assert _refresh_strategy_status(db, spec.strategy_id) == "validated"
+    assert latest_passed_validation(db, "BTC/USDT", exchange="okx", timeframe="1h") is not None
+    assert latest_passed_validation(db, "SOL/USDT", exchange="okx", timeframe="1h") is None
+    # A newer failed validation in the BTC scope revokes the last passing scope.
+    failed_btc = {
+        **rows[0], "validation_id": new_id("val"), "experiment_id": new_id("exp"),
+        "passed": False, "created_at": 30,
+    }
+    db.insert_rows("validations", VALIDATION_COLUMNS, [failed_btc])
+    assert _refresh_strategy_status(db, spec.strategy_id) == "not_validated"
+    assert latest_passed_validation(db, "BTC/USDT", exchange="okx", timeframe="1h") is None
 
 
 def test_ml_paper_revoked_when_latest_validation_fails(tmp_path, db):

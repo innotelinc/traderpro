@@ -50,7 +50,7 @@ Module layout:
 | `src/crypto_desk/data/` | Market data client, quality checks, ingest/verify service. |
 | `src/crypto_desk/anomalies/` | Robust causal volume and funding anomaly detection. |
 | `src/crypto_desk/news/` | RSS parsing, lexicon sentiment, causal bucket rebuild. |
-| `src/crypto_desk/strategies/` | Causal features, strategy spec, six rule templates, optional `ml.py` logistic generator, generator, registry. |
+| `src/crypto_desk/strategies/` | Causal features, strategy spec, six rule templates, optional cost-aware `ml.py` logistic generator, generator, registry. |
 | `src/crypto_desk/backtest/` | Vectorized engine, cost model, performance metrics, experiment persistence. |
 | `src/crypto_desk/validation/` | Chronological split, explicit gates, separately coded event-driven simulator, holdout validator. |
 | `src/crypto_desk/risk/` | Independent risk policy, manager (pure calculator), persistence helpers. |
@@ -119,9 +119,12 @@ Module layout:
 - `strategies/templates.py` defines six long-only templates and their bounded parameter grids:
   `ma_cross` (12), `donchian` (12), `rsi` (8), `volume` (8), `funding` (8), `sentiment` (4) =
   **52 candidates** in total. These rule templates stay the default baseline.
-- Optional ML: `--include-ml` adds 4 `ml_logistic` candidates (`horizon` 4/12,
-  `prob_threshold` 0.55/0.60) from `strategies/ml.py`, for 56 candidates total. The model is
-  L2 logistic regression in pure NumPy on 23 causal features, fitted deterministically.
+- Optional ML: `--include-ml` adds 1 `ml_logistic` candidate (`horizon` 12,
+  `prob_threshold` 0.50) from `strategies/ml.py`, for 53 candidates total. The model is
+  cost-aware L2 logistic regression in pure NumPy (L2 penalty 10) on 23 causal features,
+  fitted deterministically. Its label is 1 only when the next-open-to-close return over the
+  horizon beats a 50 bps round-trip cost hurdle, and a signal holds for the label horizon
+  to avoid hourly churn.
 - `strategies/generator.py` enumerates the grid, shuffles deterministically with a seed, and
   registers candidates. Each spec has a deterministic ID derived from its canonical template
   and parameters. Every generation run writes a `generation` experiment; existing rows keep
@@ -347,8 +350,12 @@ Known limits:
   feeds only expose recent items, so news history starts at the first fetch.
 - Paper fills use public top-of-book bid/ask plus costs and the last closed bar's volume for
   impact; queue position, partial fills, and exchange outages are not modelled.
-- The ML generator is a deliberately small, deterministic logistic baseline, not a deep model;
-  it is optional and must pass the same gates as rule templates to reach paper trading.
+- The ML generator is a deliberately small, deterministic cost-aware logistic baseline, not a
+  deep model; it is optional and must pass the same gates as rule templates to reach paper
+  trading.
+- A validation scores its chronological holdout once, but changing the model after seeing
+  earlier holdout results reuses the same historical split per symbol. Treat such results as
+  research evidence, not a fresh out-of-sample test.
 - Backtest and validation results describe historical data with simulated costs. They are not
   predictions or financial advice. No claim of profitability is made.
 - No real orders and no funded accounts: the code has no exchange order methods and the paper

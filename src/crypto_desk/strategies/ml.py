@@ -1,9 +1,12 @@
-"""Optional machine-learning signal generator: L2 logistic regression on causal features.
+"""Optional machine-learning signal generator: cost-aware L2 logistic regression.
 
 Causality and leakage controls:
   * Features are built by `strategies.features` from data known at each bar close.
-  * Training labels use only prices inside the fitting window (entry at next open, exit
-    `horizon` bars later); labels that would cross the fit boundary are excluded.
+  * Training labels use only prices inside the fitting window: the label is 1 when the
+    return from the next open to the close `horizon` bars later exceeds `cost_hurdle_bps`
+    (a round-trip cost hurdle). Labels that would cross the fit boundary are excluded.
+  * Signals hold for `horizon` bars after entry so the holding period matches the label
+    horizon; this prevents hourly signal churn that pays round-trip costs against noise.
   * The training screen uses walk-forward refits on strictly earlier rows, so in-sample
     training metrics are not fitted on their own future.
   * The holdout uses one frozen model fitted on the training window only; paper trading
@@ -26,20 +29,22 @@ from ..utils import json_dumps, new_id, utc_now_ms
 from .specs import ML_TEMPLATE, StrategySpec, is_ml_template
 from .templates import generate_signals as generate_rule_signals
 
-CODE_VERSION = "0.1.0"
-MODEL_TYPE = "logistic_l2_v1"
+CODE_VERSION = "0.2.0"
+MODEL_TYPE = "logistic_cost_aware_v2"
+LABEL_RULE = "close[i+horizon] > open[i+1] * (1 + cost_hurdle_bps / 10000)"
 
 ML_TEMPLATE_GRIDS: dict[str, OrderedDict[str, list[Any]]] = {
     ML_TEMPLATE: OrderedDict(
         {
-            "horizon": [4, 12],
-            "prob_threshold": [0.55, 0.60],
+            "horizon": [12],
+            "prob_threshold": [0.50],
         }
     ),
 }
 ML_TEMPLATE_FIXED: dict[str, dict[str, Any]] = {
     ML_TEMPLATE: {
-        "l2": 1.0,
+        "l2": 10.0,
+        "cost_hurdle_bps": 50.0,
         "min_train_bars": 300,
         "refit_every_bars": 48,
         "max_iter": 25,
@@ -76,6 +81,16 @@ def _num(df: pd.DataFrame, name: str) -> pd.Series:
 def _ratio(a: pd.Series, b: pd.Series) -> pd.Series:
     out = a / b.where(b.abs() > 1e-12)
     return out.replace([np.inf, -np.inf], np.nan)
+
+
+def _spec_hold_bars(spec: StrategySpec) -> int:
+    """Holding period in bars; defaults to the label horizon."""
+    return max(1, int(spec.params.get("hold_bars", spec.params.get("horizon", 1))))
+
+
+def _spec_cost_hurdle_bps(spec: StrategySpec) -> float:
+    default = float(ML_TEMPLATE_FIXED[ML_TEMPLATE]["cost_hurdle_bps"])
+    return float(spec.params.get("cost_hurdle_bps", default))
 
 
 def ml_feature_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -188,15 +203,19 @@ def fit_ml_model(train_frame: pd.DataFrame, spec: StrategySpec) -> MLModel:
     p = spec.params
     horizon = int(p["horizon"])
     threshold = float(p["prob_threshold"])
-    l2 = float(p.get("l2", 1.0))
+    l2 = float(p.get("l2", ML_TEMPLATE_FIXED[ML_TEMPLATE]["l2"]))
     max_iter = int(p.get("max_iter", 25))
     warmup = int(p.get("feature_warmup_bars", 200))
+    cost_hurdle_bps = _spec_cost_hurdle_bps(spec)
+    hold_bars = _spec_hold_bars(spec)
     if horizon < 1:
         raise ValueError("horizon must be >= 1")
     if not (0.0 < threshold < 1.0):
         raise ValueError("prob_threshold must be between 0 and 1")
     if l2 < 0:
         raise ValueError("l2 must be >= 0")
+    if not (math.isfinite(cost_hurdle_bps) and cost_hurdle_bps >= 0.0):
+        raise ValueError("cost_hurdle_bps must be finite and >= 0")
 
     n = len(train_frame)
     if "ts" not in train_frame.columns:
@@ -223,7 +242,9 @@ def fit_ml_model(train_frame: pd.DataFrame, spec: StrategySpec) -> MLModel:
     with np.errstate(divide="ignore", invalid="ignore"):
         fwd = future_close / next_open - 1.0
     finite_fwd = np.isfinite(fwd)
-    labels[valid_label & finite_fwd] = (fwd[valid_label & finite_fwd] > 0.0).astype(float)
+    hurdle = cost_hurdle_bps / 10_000.0
+    eligible = valid_label & finite_fwd
+    labels[eligible] = (fwd[eligible] > hurdle).astype(float)
 
     X = ml_feature_frame(train_frame)
     # Core features guard against fitting on warm-up rows full of imputed values.
@@ -286,12 +307,14 @@ def fit_ml_model(train_frame: pd.DataFrame, spec: StrategySpec) -> MLModel:
         "horizon": horizon,
         "prob_threshold": threshold,
         "l2": l2,
+        "cost_hurdle_bps": cost_hurdle_bps,
+        "hold_bars": hold_bars,
         "max_iter": max_iter,
         "feature_warmup_bars": warmup,
         "min_train_bars": int(p.get("min_train_bars", 300)),
         "refit_every_bars": int(p.get("refit_every_bars", 48)),
         "min_fit_samples": MIN_FIT_SAMPLES,
-        "label_rule": "close[i+horizon] > open[i+1]",
+        "label_rule": LABEL_RULE,
     }
     return MLModel(
         model_type=MODEL_TYPE,
@@ -338,10 +361,55 @@ def predict_ml_proba(frame: pd.DataFrame, model: MLModel) -> np.ndarray:
     return np.clip(_sigmoid(logit), 0.0, 1.0)
 
 
-def predict_ml_signals(frame: pd.DataFrame, model: MLModel, threshold: float) -> pd.Series:
+def probabilities_to_target(proba: np.ndarray | pd.Series, threshold: float, hold_bars: int) -> np.ndarray:
+    """Turn a probability series into a causal 0/1 target with a fixed holding period.
+
+    When flat, the first bar with probability >= threshold starts a hold of `hold_bars`
+    bars. New signals are ignored while a hold is active. This matches the label horizon
+    and prevents hourly churn against transaction costs.
+    """
+    arr = np.asarray(proba, dtype=float)
+    n = arr.size
+    target = np.zeros(n, dtype=float)
+    hold = max(1, int(hold_bars))
+    i = 0
+    while i < n:
+        if math.isfinite(float(arr[i])) and float(arr[i]) >= float(threshold):
+            end = min(n, i + hold)
+            target[i:end] = 1.0
+            i = end
+        else:
+            i += 1
+    return target
+
+
+def predict_ml_signals(
+    frame: pd.DataFrame, model: MLModel, threshold: float, hold_bars: int | None = None
+) -> pd.Series:
     proba = predict_ml_proba(frame, model)
-    target = (proba >= float(threshold)).astype(float)
+    if hold_bars is None:
+        hold_bars = int(model.hyperparams.get("hold_bars", model.hyperparams.get("horizon", 1)))
+    target = probabilities_to_target(proba, threshold, hold_bars)
     return pd.Series(target, index=frame.index, name="target", dtype=float)
+
+
+def _walk_forward_proba(train_frame: pd.DataFrame, spec: StrategySpec) -> np.ndarray:
+    n = len(train_frame)
+    proba = np.full(n, np.nan, dtype=float)
+    if n == 0:
+        return proba
+    start = int(spec.params.get("min_train_bars", 300))
+    step = max(1, int(spec.params.get("refit_every_bars", 48)))
+    i = start
+    while i < n:
+        end = min(n, i + step)
+        try:
+            model = fit_ml_model(train_frame.iloc[:i], spec)
+            proba[i:end] = predict_ml_proba(train_frame.iloc[i:end], model)
+        except ValueError:
+            proba[i:end] = np.nan
+        i = end
+    return proba
 
 
 def train_signals(train_frame: pd.DataFrame, spec: StrategySpec) -> pd.Series:
@@ -349,22 +417,13 @@ def train_signals(train_frame: pd.DataFrame, spec: StrategySpec) -> pd.Series:
     if not is_ml_template(spec.template):
         return generate_rule_signals(train_frame, spec)
     n = len(train_frame)
-    target = np.zeros(n, dtype=float)
     if n == 0:
+        target = np.zeros(n, dtype=float)
         return pd.Series(target, index=train_frame.index, name="target", dtype=float)
-    start = int(spec.params.get("min_train_bars", 300))
-    step = max(1, int(spec.params.get("refit_every_bars", 48)))
-    threshold = float(spec.params["prob_threshold"])
-    i = start
-    while i < n:
-        end = min(n, i + step)
-        try:
-            model = fit_ml_model(train_frame.iloc[:i], spec)
-            proba = predict_ml_proba(train_frame.iloc[i:end], model)
-            target[i:end] = (proba >= threshold).astype(float)
-        except ValueError:
-            target[i:end] = 0.0
-        i = end
+    proba = _walk_forward_proba(train_frame, spec)
+    target = probabilities_to_target(
+        proba, float(spec.params["prob_threshold"]), _spec_hold_bars(spec)
+    )
     return pd.Series(target, index=train_frame.index, name="target", dtype=float)
 
 
@@ -378,7 +437,12 @@ def holdout_signals(
     first_holdout_ts = int(pd.to_numeric(holdout_frame["ts"], errors="coerce").iloc[0])
     if not (model.trained_end_ts < first_holdout_ts and model.label_end_ts <= first_holdout_ts):
         raise ValueError("ML model training labels reach into the holdout window")
-    signal = predict_ml_signals(holdout_frame, model, float(spec.params["prob_threshold"]))
+    signal = predict_ml_signals(
+        holdout_frame,
+        model,
+        float(spec.params["prob_threshold"]),
+        hold_bars=_spec_hold_bars(spec),
+    )
     return signal, model
 
 
@@ -532,9 +596,23 @@ def ml_artifact_problem(
             rel_tol=0.0,
             abs_tol=1e-12,
         )
+        cost_ok = math.isclose(
+            float(hyper.get("cost_hurdle_bps")),
+            _spec_cost_hurdle_bps(spec),
+            rel_tol=0.0,
+            abs_tol=1e-9,
+        )
+        l2_ok = math.isclose(
+            float(hyper.get("l2")),
+            float(spec.params.get("l2", ML_TEMPLATE_FIXED[ML_TEMPLATE]["l2"])),
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        )
+        hold_ok = int(hyper.get("hold_bars")) == _spec_hold_bars(spec)
+        label_ok = hyper.get("label_rule") == LABEL_RULE
     except (TypeError, ValueError):
         return "ML artifact hyperparameters are malformed"
-    if not horizon_ok or not threshold_ok:
+    if not (horizon_ok and threshold_ok and cost_ok and l2_ok and hold_ok and label_ok):
         return "ML artifact hyperparameters do not match the selected strategy"
     if not artifact.get("dataset_hash"):
         return "ML artifact has no training dataset hash"
@@ -591,6 +669,7 @@ __all__ = [
     "MLModel",
     "fit_ml_model",
     "holdout_signals",
+    "probabilities_to_target",
     "latest_ml_model_id",
     "load_ml_model",
     "ml_artifact_problem",

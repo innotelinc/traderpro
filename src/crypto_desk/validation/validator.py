@@ -62,6 +62,31 @@ def _relative_diff(a: float, b: float) -> float:
     return abs(float(a) - float(b)) / max(1.0, abs(float(b)))
 
 
+def _refresh_strategy_status(db: Database, strategy_id: str) -> str:
+    """Set registry status from the latest validation in every symbol/exchange/timeframe scope.
+
+    A strategy is 'validated' when at least one scope's latest validation passed. Paper
+    eligibility still requires the latest validation in that specific scope to have passed,
+    so a failure on one symbol does not revoke a pass on another symbol.
+    """
+    latest = db.query(
+        """
+        SELECT passed FROM (
+            SELECT passed, ROW_NUMBER() OVER (
+                PARTITION BY strategy_id, symbol, exchange, timeframe
+                ORDER BY created_at DESC, validation_id DESC
+            ) AS rn
+            FROM validations WHERE strategy_id = ?
+        ) WHERE rn = 1
+        """,
+        [strategy_id],
+    )
+    any_passed = bool(latest["passed"].astype(bool).any()) if not latest.empty else False
+    status = "validated" if any_passed else "not_validated"
+    set_strategy_status(db, strategy_id, status)
+    return status
+
+
 def validate_strategy(
     db: Database,
     *,
@@ -248,14 +273,9 @@ def validate_strategy(
             }
         ],
     )
-    if passed:
-        set_strategy_status(db, spec.strategy_id, "validated")
-    else:
-        current = db.scalar("SELECT status FROM strategies WHERE strategy_id = ?", [spec.strategy_id])
-        if current in {"candidate", "validated"}:
-            # A failed revalidation must revoke an earlier pass; paper trading only
-            # accepts strategies whose registry status is currently 'validated'.
-            set_strategy_status(db, spec.strategy_id, "not_validated")
+    # A failed revalidation revokes that scope's earlier pass. The registry stays
+    # 'validated' while another symbol scope still has a passing latest validation.
+    _refresh_strategy_status(db, spec.strategy_id)
     return {
         "validation_id": validation_id,
         "experiment_id": experiment_id,

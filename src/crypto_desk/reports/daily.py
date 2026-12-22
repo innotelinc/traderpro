@@ -12,7 +12,8 @@ from ..config import Settings
 from ..db import Database
 from ..news.service import news_summary
 from ..risk.policy import RiskPolicy
-from ..strategies.specs import strategy_family
+from ..strategies.ml import ML_TEMPLATE_FIXED
+from ..strategies.specs import ML_TEMPLATE, strategy_family
 from ..utils import date_utc, funding_symbol_for, iso_utc, new_id, timeframe_to_ms, utc_now_ms
 
 DAY_MS = 86_400_000
@@ -581,6 +582,9 @@ def generate_daily_report(
     sections.append(("6. Risk controls", risk_md))
 
     # --- methodology / limitations ---
+    ml_fixed = ML_TEMPLATE_FIXED.get(ML_TEMPLATE, {})
+    ml_l2 = float(ml_fixed.get("l2", 10.0))
+    ml_hurdle = float(ml_fixed.get("cost_hurdle_bps", 50.0))
     methodology_md = "\n".join(
         [
             f"- Data: public {settings.exchange.upper()} spot candles and funding history through CCXT; public RSS feeds. "
@@ -595,10 +599,15 @@ def generate_daily_report(
             "holdout is scored once with explicit gates and a separately coded event-driven simulator. When ML is "
             "enabled, the best eligible rule candidate (baseline) and the best eligible ML candidate are both validated "
             "on the same holdout with the same gates and paper eligibility rules.",
-            "- Machine learning: optional L2 logistic regression on causal features. The training screen uses "
+            f"- Machine learning: optional cost-aware L2 logistic regression on causal features (L2 penalty {ml_l2:g}). "
+            f"The label requires the forward return over the horizon to clear a {ml_hurdle:g} bps round-trip cost "
+            "hurdle, and a signal holds for the label horizon to avoid hourly churn. The training screen uses "
             "walk-forward refits on earlier rows only. The holdout uses one model fitted on the training window only "
             "(labels that end after the train boundary are excluded). Paper trading loads that frozen stored model "
             "artifact and never retrains on holdout or live data; a model that fails the gates is not eligible.",
+            "- Holdout reuse: each validation scores its chronological holdout once, but changing the model after "
+            "seeing earlier holdout results reuses the same historical split. Treat such results as research "
+            "evidence, not a fresh out-of-sample test.",
             "- News sentiment is a lexicon baseline, not a language model. RSS feeds only provide recent items, so stored "
             "news history starts at the first fetch and buckets use first-fetch time for causal use.",
             "- Paper trading marks positions at mid, fills buys at ask and sells at bid with costs, and records orders, "
