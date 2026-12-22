@@ -7,9 +7,9 @@ __pycache__/
 build/
 dist/
 
-# Local runtime data, reports and secrets
-data/
-reports/
+# Local runtime data, reports and secrets (repo root only; src packages use these names)
+/data/
+/reports/
 .env
 .env.*
 *.duckdb
