@@ -1,0 +1,208 @@
+"""Daily research pipeline and UTC scheduler."""
+
+from __future__ import annotations
+
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from .anomalies.service import detect_all
+from .config import Settings
+from .data.market import fetch_market_snapshot
+from .db import Database
+from .news.service import ingest_news
+from .notify.telegram import TelegramNotifier, format_report_notification
+from .paper.trader import PaperTrader
+from .reports.daily import generate_daily_report
+from .research import run_research
+from .risk.policy import RiskPolicy
+from .utils import iso_utc, utc_now_ms
+
+
+def next_run_utc_ms(now_ms: int, at_utc: str = "06:00") -> int:
+    """Return the next UTC epoch ms at HH:MM strictly after now_ms."""
+    try:
+        hour_text, minute_text = at_utc.strip().split(":")
+        hour, minute = int(hour_text), int(minute_text)
+    except (ValueError, AttributeError) as exc:
+        raise ValueError("at_utc must use HH:MM (24-hour UTC), e.g. 06:00") from exc
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError("at_utc must use HH:MM in 00:00..23:59")
+    now = datetime.fromtimestamp(int(now_ms) / 1000.0, tz=timezone.utc)
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target.timestamp() * 1000 <= int(now_ms):
+        target = target + timedelta(days=1)
+    return int(target.timestamp() * 1000)
+
+
+def daily_research_pipeline(
+    settings: Settings,
+    db: Database,
+    *,
+    symbols: tuple[str, ...] | list[str] | None = None,
+    days: int | None = None,
+    funding_days: int | None = None,
+    templates: list[str] | tuple[str, ...] | None = None,
+    seed: int = 42,
+    max_candidates: int | None = None,
+    include_ml: bool = False,
+    policy: RiskPolicy | None = None,
+    skip_fetch: bool = False,
+    skip_news: bool = False,
+    skip_paper: bool = False,
+    notifier: Any | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run fetch -> anomalies -> news -> research -> paper -> report -> notification.
+
+    A failure in a data or paper step is captured and reported; the daily report is still
+    generated from whatever is stored so the state is visible.
+    """
+    log = progress or (lambda _m: None)
+    settings.ensure_dirs()
+    policy = policy or RiskPolicy()
+    symbols_tuple = tuple(symbols or settings.symbols)
+    errors: list[dict[str, Any]] = []
+    summary: dict[str, Any] = {"started_at": utc_now_ms(), "errors": errors}
+
+    # 1. Public market data
+    if skip_fetch:
+        summary["fetch"] = {"skipped": True}
+        log("fetch: skipped")
+    else:
+        log(f"fetch: public market data for {', '.join(symbols_tuple)}")
+        try:
+            summary["fetch"] = fetch_market_snapshot(
+                settings, db, symbols=symbols_tuple, days=days, funding_days=funding_days
+            )
+            for err in summary["fetch"].get("errors", []):
+                errors.append({"step": "fetch", **err})
+            log(
+                f"fetch: stored {sum(summary['fetch']['candles'].values())} candle rows, "
+                f"{sum(summary['fetch']['funding'].values())} funding rows, "
+                f"{len(summary['fetch']['tickers'])} tickers; errors={len(summary['fetch']['errors'])}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            err = f"{type(exc).__name__}: {exc}"
+            errors.append({"step": "fetch", "error": err})
+            summary["fetch"] = {"error": err}
+            log(f"fetch: failed ({err})")
+
+    # 2. Anomalies
+    try:
+        summary["anomalies"] = detect_all(settings, db, symbols=symbols_tuple)
+        log(f"anomalies: {summary['anomalies']['total']} rows stored")
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+        errors.append({"step": "anomalies", "error": err})
+        summary["anomalies"] = {"error": err}
+        log(f"anomalies: failed ({err})")
+
+    # 3. News and sentiment
+    if skip_news:
+        summary["news"] = {"skipped": True}
+        log("news: skipped")
+    else:
+        log("news: fetching public RSS feeds")
+        try:
+            summary["news"] = ingest_news(settings, db)
+            for err in summary["news"].get("errors", []):
+                errors.append({"step": "news", **err})
+            log(
+                f"news: new={summary['news']['new_articles']} fetched={summary['news']['fetched_articles']} "
+                f"buckets={summary['news']['buckets']} errors={len(summary['news']['errors'])}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            err = f"{type(exc).__name__}: {exc}"
+            errors.append({"step": "news", "error": err})
+            summary["news"] = {"error": err}
+            log(f"news: failed ({err})")
+
+    # 4. Generation, training selection, holdout validation
+    log(f"research: generating candidates and validating on holdout for {', '.join(symbols_tuple)}")
+    try:
+        summary["research"] = run_research(
+            settings, db, symbols=symbols_tuple, templates=templates, seed=seed,
+            max_candidates=max_candidates, policy=policy, include_ml=include_ml, progress=log,
+        )
+        for err in summary["research"].get("errors", []):
+            errors.append({"step": "research", **err})
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"
+        errors.append({"step": "research", "error": err})
+        summary["research"] = {"error": err}
+        log(f"research: failed ({err})")
+
+    # 5. Paper trading
+    if notifier is None:
+        notifier = TelegramNotifier(db)
+    if skip_paper:
+        summary["paper"] = {"skipped": True}
+        log("paper: skipped")
+    else:
+        log("paper: evaluating public quotes and validated strategies")
+        trader = PaperTrader(settings, db, policy=policy, notifier=notifier)
+        try:
+            summary["paper"] = trader.step(symbols=symbols_tuple)
+            log(
+                f"paper: status={summary['paper']['status']} equity={summary['paper'].get('equity')} "
+                f"fills={len(summary['paper'].get('fills', []))} halted={summary['paper'].get('halted')}"
+            )
+            for err in summary["paper"].get("errors", []):
+                errors.append({"step": "paper", **err})
+        except Exception as exc:  # noqa: BLE001
+            err = f"{type(exc).__name__}: {exc}"
+            errors.append({"step": "paper", "error": err})
+            summary["paper"] = {"status": "error", "error": err}
+            log(f"paper: failed ({err})")
+        finally:
+            trader.close()
+
+    # 6. Daily report
+    log("report: writing daily research report")
+    report = generate_daily_report(settings, db, policy=policy)
+    summary["report"] = {
+        "report_id": report["report_id"],
+        "report_date": report["report_date"],
+        "path": report["path"],
+        "n_sections": report["n_sections"],
+    }
+    log(f"report: saved {report['path']}")
+
+    # 7. Telegram (real if configured, otherwise local dry-run outbox)
+    message = format_report_notification(report["report_date"], report["markdown"], report["path"])
+    notification = notifier.send(
+        event_type="daily_report",
+        message=message,
+        meta={"report_id": report["report_id"], "path": report["path"], "errors": len(errors)},
+    )
+    summary["notification"] = notification
+    log(f"notify: channel={notification.get('channel')} status={notification.get('status')}")
+    summary["finished_at"] = utc_now_ms()
+    return summary
+
+
+def run_scheduler(
+    settings: Settings,
+    db: Database,
+    *,
+    at_utc: str = "06:00",
+    run_now: bool = False,
+    **pipeline_kwargs: Any,
+) -> None:
+    """Blocking daily scheduler. Use Ctrl+C to stop. Designed for a persistent local process."""
+    next_run_utc_ms(utc_now_ms(), at_utc)  # validate input early
+    if run_now:
+        print(f"[{iso_utc(utc_now_ms())}] running daily pipeline now", flush=True)
+        daily_research_pipeline(settings, db, progress=print, **pipeline_kwargs)
+    while True:
+        now = utc_now_ms()
+        target = next_run_utc_ms(now, at_utc)
+        delay = max(1.0, (target - now) / 1000.0)
+        print(f"[{iso_utc(utc_now_ms())}] next daily run at {iso_utc(target)} UTC", flush=True)
+        time.sleep(delay)
+        print(f"[{iso_utc(utc_now_ms())}] starting scheduled daily pipeline", flush=True)
+        try:
+            daily_research_pipeline(settings, db, progress=print, **pipeline_kwargs)
+        except Exception as exc:  # noqa: BLE001 - keep scheduler alive
+            print(f"scheduled run failed: {type(exc).__name__}: {exc}", flush=True)

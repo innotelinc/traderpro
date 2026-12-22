@@ -1,0 +1,126 @@
+"""Read-only dashboard tests: health, JSON status, HTML, latest report, method allowlist."""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from dataclasses import replace
+
+import pytest
+
+from crypto_desk.config import Settings
+from crypto_desk.reports.daily import generate_daily_report
+from crypto_desk.strategies.generator import generate_and_register
+from crypto_desk.utils import json_dumps, new_id, utc_now_ms
+from crypto_desk.validation.validator import VALIDATION_COLUMNS
+from crypto_desk.web import create_server
+
+
+def _get(url: str, method: str = "GET"):
+    request = urllib.request.Request(url, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, response.headers.get("Content-Type", ""), response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers.get("Content-Type", ""), exc.read().decode("utf-8")
+
+
+@pytest.fixture()
+def running_server(tmp_path, db):
+    settings = replace(
+        Settings(), data_dir=tmp_path / "data", report_dir=tmp_path / "reports",
+        symbols=("BTC/USDT",), paper_account_id="paper-web",
+    )
+    settings.ensure_dirs()
+    server = create_server(settings, host="127.0.0.1", port=0, db=db, quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        yield base, settings, db
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_healthz_and_empty_status_and_html(running_server):
+    base, settings, db = running_server
+    code, ctype, body = _get(f"{base}/healthz")
+    assert code == 200 and "application/json" in ctype
+    payload = json.loads(body)
+    assert payload["status"] == "ok" and payload["service"] == "traderpro"
+
+    code, _, body = _get(f"{base}/api/status")
+    assert code == 200
+    status = json.loads(body)
+    assert status["mode"] == "research_and_paper_only"
+    assert "No real orders" in status["safety"]
+    assert status["data"]["candles"] == 0
+    assert status["validations"] == {"total": 0, "passed": 0, "latest": []}
+    assert status["paper"]["exists"] is False
+    assert status["latest_report"] is None
+
+    code, ctype, body = _get(f"{base}/")
+    assert code == 200 and "text/html" in ctype
+    assert "TraderPro crypto research desk" in body
+    assert "No real orders" in body
+    assert "No holdout validations recorded yet" in body
+    assert "No daily report has been generated yet" in body
+
+    code, _, body = _get(f"{base}/report")
+    assert code == 404 and "no report available" in body
+    code, _, body = _get(f"{base}/does-not-exist")
+    assert code == 404 and "not found" in body
+
+
+def test_dashboard_404_and_methods_read_only(running_server):
+    base, _, _ = running_server
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        code, _, body = _get(f"{base}/api/status", method=method)
+        assert code == 405, method
+        assert "read-only" in body
+
+
+def test_status_and_report_reflect_stored_rule_and_ml_validations(running_server):
+    base, settings, db = running_server
+    report = generate_daily_report(settings, db)
+    assert report["n_sections"] == 8
+    code, ctype, body = _get(f"{base}/report")
+    assert code == 200 and "text/markdown" in ctype
+    assert body == report["markdown"]
+    assert "Latest holdout validation per symbol and strategy family" in body
+
+    gen = generate_and_register(settings, db, templates=["ma_cross"], seed=1, max_candidates=1)
+    sid = gen["strategy_ids"][0]
+    db.execute("UPDATE strategies SET status = 'validated' WHERE strategy_id = ?", [sid])
+    now = utc_now_ms()
+    for family_template, symbol, passed in (("ma_cross", "BTC/USDT", True), (None, "ETH/USDT", False)):
+        db.insert_rows(
+            "validations", VALIDATION_COLUMNS,
+            [{
+                "validation_id": new_id("val"), "experiment_id": new_id("exp"),
+                "strategy_id": sid, "symbol": symbol, "exchange": "okx", "timeframe": "1h",
+                "split_ts": 1, "train_start_ts": 1, "train_end_ts": 2, "holdout_start_ts": 3,
+                "holdout_end_ts": 4, "n_candidates": 1, "passed": passed,
+                "gates_json": json_dumps([]),
+                "metrics_json": json_dumps({"holdout": {"total_return": 0.05, "sharpe": 1.2, "max_drawdown": 0.03, "trades_closed": 4, "benchmark_return": 0.01}}),
+                "selection_json": "{}", "created_at": now + (1 if passed else 0),
+            }],
+        )
+    code, _, body = _get(f"{base}/api/status")
+    status = json.loads(body)
+    assert status["validations"]["total"] == 2 and status["validations"]["passed"] == 1
+    latest = status["validations"]["latest"]
+    assert [(v["symbol"], v["family"], v["passed"]) for v in latest] == [
+        ("BTC/USDT", "rule", True), ("ETH/USDT", "rule", False)
+    ]
+    assert status["latest_report"]["report_date"] == report["report_date"]
+
+    code, _, html_body = _get(f"{base}/")
+    assert code == 200
+    assert sid in html_body and "PASS" in html_body and "FAIL" in html_body
+    assert "Family" in html_body and "RULE" in html_body
+    assert "<pre class=\"report\">" in html_body

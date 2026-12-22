@@ -1,0 +1,349 @@
+# Architecture and verification guide
+
+This desk is a local, public-data-only research system for crypto spot markets. It turns
+public exchange candles, public funding history, and public news feeds into recorded
+experiments, out-of-sample validations, simulated paper trades, and a daily Markdown report.
+
+**Hard safety boundary:** it never reads exchange API keys, never calls account or order
+endpoints, never places real orders, and never presents simulated or in-sample results as real
+performance. Only `src/crypto_desk/safety.py` imports `ccxt`.
+
+## 1. System map
+
+```text
+                 public OKX spot/funding  +  public RSS feeds  +  public tickers
+                                      |
+                         safety.PublicMarketClient (allowlist)
+                                      |
+        +-----------------------------+-------------------------------+
+        |                             |                               |
+  data/ (candles, funding,      news/ (RSS, lexicon,          anomalies/ (volume,
+  tickers, quality checks)      sentiment buckets)             funding robust z)
+        |                             |                               |
+        +-----------------------------+-------------------------------+
+                                      |
+                              DuckDB (data/desk.duckdb)
+                                      |
+        +-----------------------------+-------------------------------+
+        |                             |                               |
+  strategies/ (6 rule templates, research.py + validation/     risk/ (independent
+  52 baseline candidates +       (train select, holdout,          limits, kill switch,
+  optional ML generator)         independent simulator)           decisions persisted)
+        |                             |                               |
+        +-----------------------------+-------------------------------+
+                                      |
+                        paper/ (simulated broker + trader)
+                                      |
+              notify/ (Telegram or dry-run outbox)  reports/ (daily Markdown)
+                                      |
+              pipeline.py + cli.py (`desk`) + web.py (read-only dashboard)
+```
+
+Module layout:
+
+| Path | Role |
+| --- | --- |
+| `src/crypto_desk/safety.py` | Sole `ccxt` boundary. `PublicMarketClient` exposes only an allowlist of public read methods and strips all credentials. |
+| `src/crypto_desk/config.py` | Symbols, exchange, history, costs, validation thresholds, paper account defaults, env overrides. |
+| `src/crypto_desk/db.py` | DuckDB schema, persistent connection, bulk upserts/inserts, nested sessions. |
+| `src/crypto_desk/datasets.py` | Loads causal feature frames (candles + funding + sentiment merged on availability time). |
+| `src/crypto_desk/data/` | Market data client, quality checks, ingest/verify service. |
+| `src/crypto_desk/anomalies/` | Robust causal volume and funding anomaly detection. |
+| `src/crypto_desk/news/` | RSS parsing, lexicon sentiment, causal bucket rebuild. |
+| `src/crypto_desk/strategies/` | Causal features, strategy spec, six rule templates, optional `ml.py` logistic generator, generator, registry. |
+| `src/crypto_desk/backtest/` | Vectorized engine, cost model, performance metrics, experiment persistence. |
+| `src/crypto_desk/validation/` | Chronological split, explicit gates, separately coded event-driven simulator, holdout validator. |
+| `src/crypto_desk/risk/` | Independent risk policy, manager (pure calculator), persistence helpers. |
+| `src/crypto_desk/paper/` | Simulated broker and paper trader using only validated strategies. |
+| `src/crypto_desk/notify/` | Telegram notifier with local dry-run outbox. |
+| `src/crypto_desk/reports/` | Daily report generator. |
+| `src/crypto_desk/pipeline.py` | Daily orchestration and UTC scheduler helpers. |
+| `src/crypto_desk/web.py` | Read-only stdlib HTTP dashboard (`/`, `/api/status`, `/report`, `/healthz`) for containers. |
+| `src/crypto_desk/cli.py` | `desk` command line interface (including `serve`). |
+
+## 2. Component by component
+
+### Component 1 - Historical and real-time market data
+
+- `data/client.py`: `MarketDataClient` paginates public OHLCV history, keeps only **fully closed**
+  bars (`open_ts + timeframe <= now`), deduplicates sorted timestamps, reads settled public
+  funding history for the mapped linear swap (for example `BTC/USDT` -> `BTC/USDT:USDT`), and
+  validates live tickers (`0 < bid <= ask`, `last > 0`). If the venue omits quote volume it is
+  derived as base volume x close and labelled as derived in the report. If OHLCV pagination
+  reaches `max_calls` before the requested range ends, it raises `MarketDataError` instead of
+  silently truncating history.
+- `data/quality.py` runs checks (duplicates, monotonic time, gap count, OHLC consistency,
+  non-positive volume, coverage) and records them in `data_quality`; each ingest writes
+  `ingestion_runs`.
+- Defaults: OKX public spot, symbols `BTC/USDT`, `ETH/USDT`, `SOL/USDT`, timeframe `1h`,
+  90 days of candles, 120 days of funding. Binance and Bybit were geo-blocked on the
+  development network; other venues can be selected with `DESK_EXCHANGE` if their CCXT public
+  endpoints work and the funding symbol mapping is checked.
+- Verify:
+  - `uv run desk data fetch`
+  - `uv run desk data verify` refetches recent closed bars from the public exchange and
+    compares them field by field with DuckDB (non-zero exit on mismatch).
+  - `uv run desk data quality`
+  - `RUN_NETWORK_TESTS=1 uv run pytest tests/test_network.py` (live OKX check).
+
+### Component 2 - Funding and volume anomaly detection
+
+- `anomalies/volume.py` and `anomalies/funding.py` compute a causal robust z-score against
+  strictly prior observations only: volume on log quote volume with a 168-bar window (48 minimum
+  observations, threshold 3.5); funding with a 90-settlement window (21 minimum, threshold 3.0).
+  A median/MAD scale is used, and the direction (`spike`/`drop`, `high`/`low`) is recorded.
+- `available_at` is the bar close for volume and the settlement timestamp for funding, so a
+  downstream strategy can only use the signal once it was actually knowable.
+- Each detection run recomputes and replaces the stored rows for that detector method, exchange, and
+  symbol, so repeated runs are idempotent and results stay traceable to a method name and params.
+- Verify: `uv run desk anomalies detect`, `uv run desk anomalies list --kind funding`, and
+  `uv run pytest tests/test_anomalies.py` (causality, thresholds, min history, reproducibility).
+
+### Component 3 - News and sentiment analysis
+
+- `news/feeds.py` downloads public RSS/Atom feeds with the standard library (`urllib` and
+  `xml.etree`), strips HTML, and parses dates. Default feeds: Cointelegraph, Decrypt,
+  Bitcoin Magazine, The Block, and Investing.com crypto. CoinDesk returned HTTP 429 during
+  development; CryptoCompare needs an API key and is not used.
+- `news/sentiment.py` is a transparent finance/crypto lexicon scored on headline and summary
+  in `[-1, 1]` with local negation handling; labels use a +/-0.15 threshold. It is a baseline,
+  not a language model.
+- Articles deduplicate by URL with `INSERT OR IGNORE`, so the first fetch time is preserved.
+  Hourly `sentiment_buckets` are rebuilt causally and carry `available_at =
+  max(published_at, first fetched_at)`.
+- Verify: `uv run desk news fetch`, `uv run desk news list`, and
+  `uv run pytest tests/test_news.py` (lexicon, negation, dedupe, first-fetch causality).
+
+### Component 4 - Automated strategy generation
+
+- `strategies/templates.py` defines six long-only templates and their bounded parameter grids:
+  `ma_cross` (12), `donchian` (12), `rsi` (8), `volume` (8), `funding` (8), `sentiment` (4) =
+  **52 candidates** in total. These rule templates stay the default baseline.
+- Optional ML: `--include-ml` adds 4 `ml_logistic` candidates (`horizon` 4/12,
+  `prob_threshold` 0.55/0.60) from `strategies/ml.py`, for 56 candidates total. The model is
+  L2 logistic regression in pure NumPy on 23 causal features, fitted deterministically.
+- `strategies/generator.py` enumerates the grid, shuffles deterministically with a seed, and
+  registers candidates. Each spec has a deterministic ID derived from its canonical template
+  and parameters. Every generation run writes a `generation` experiment; existing rows keep
+  their validation status when generation is repeated.
+- `strategies/features.py` builds causal features (rolling windows, z-scores, funding and
+  sentiment merges on `available_at <= bar close`). `datasets.py` fingerprints frames for
+  experiment traceability.
+- Verify: `uv run desk strategies generate`, `uv run desk strategies list`, and
+  `uv run pytest tests/test_strategies.py tests/test_anomalies.py` (causal features, no
+  look-ahead mutation, deterministic IDs).
+
+### Component 5 - Historical backtesting
+
+- `backtest/engine.py` is a vectorized long-only spot simulator. Signals are decided at bar
+  close and executed at the **next bar open**; the risk layer sizes each target; a 1% weight
+  tolerance limits churn. Trades and fees are simulated with a full ledger of fills, fees,
+  slippage, and equity.
+- `backtest/costs.py` models realistic costs: **15 bps taker fee** (matching OKX public fee
+  metadata), **5 bps base slippage**, and square-root market impact with coefficient **25 bps**
+  capped at **100 bps**, using the previous bar's dollar volume. Buy-and-hold benchmark is
+  cost-adjusted.
+- `backtest/metrics.py` reports total return, CAGR, Sharpe, Sortino, max drawdown, Calmar,
+  volatility, hit rate, profit factor, closed trades, turnover, exposure, fees, slippage, and
+  benchmark return.
+- `backtest/store.py` writes each run to `experiments`, `backtest_results`, `equity_curves`,
+  and `trades`. Every run is identified by experiment ID, dataset fingerprint, config, and code
+  version.
+- Verify: `uv run desk backtest run --strategy-id <ID>` (clearly labelled in-sample only), then
+  inspect with `uv run desk status` and `uv run pytest tests/test_backtest.py` (next-open
+  execution, cost formulas, circuit breakers, deterministic metrics).
+
+### Component 6 - Independent strategy validation
+
+- `validation/validator.py`: one chronological split per symbol (30% holdout, at least 300
+  training bars and 200 holdout bars). A single candidate is selected on training metrics
+  only after a minimum of 5 closed training trades. The holdout is scored once, starting flat.
+- `validation/independent_engine.py` is a separately coded, event-driven simulator used as a
+  cross-check. The vectorized and independent results must agree within `1e-9` relative
+  tolerance (final equity, return, drawdown, fees, closed-trade count).
+- `validation/gates.py`: all gates must pass for `passed = true`: sufficient holdout bars,
+  independent engine match, at least 3 closed out-of-sample trades, positive return after
+  costs, Sharpe >= 0.5, max drawdown <= 20%, and return above the cost-adjusted buy-and-hold
+  benchmark. A failed validation never marks a strategy validated.
+- A failed validation revokes an earlier `validated` status (sets it to `not_validated`), so
+  stale passes cannot survive a later failure. Eligible paper strategies must have a current
+  registry status of `validated` and their most recent validation for the matching symbol,
+  exchange, and timeframe must have passed.
+- ML validation: the training screen uses walk-forward refits on strictly earlier training
+  rows (`train_signals`). The holdout uses one frozen model fitted on the training window only
+  (`holdout_signals`): labels use next-open entry and `horizon`-bar exit, labels ending past
+  the train boundary are excluded, and the model must have `trained_end_ts < first_holdout_ts`.
+  The fitted artifact is stored in `ml_models` and linked from validation `metrics_json`.
+  ML candidates go through the identical gate list, pass/fail logic, and status demotion.
+- Two-family comparison: when ML is enabled, `research.py` selects the best eligible rule
+  candidate and the best eligible ML candidate separately on training metrics, then validates
+  both on the same holdout split. The report compares Rule and ML rows side by side.
+- `research.py` records the generation, every training screen run, the selected holdout
+  experiment(s), and a compact `research_run` summary experiment.
+- Verify: `uv run desk research run [--include-ml]` or `uv run desk validate run --strategy-id <ID>`,
+  then `uv run desk status`; `uv run pytest tests/test_validation.py` (split logic, gate
+  failures, untouched holdout, engine parity, no candidate leakage).
+
+### Component 7 - Portfolio risk management
+
+- `risk/policy.py` and `risk/manager.py` are a pure calculator over explicit account state and
+  import no strategy, backtest, or broker code. Callers persist every decision
+  (`risk_decisions`) and risk event (`risk_events`).
+- Policy defaults: max 25% per symbol, max 75% gross exposure, at least 20% cash, 20% annual
+  volatility target with per-asset vol scaling (floored at 5%, fallback 80%), max 15% drawdown
+  kill switch (latching), max 3% daily loss (flatten and block new entries for that UTC day),
+  max 25% equity notional increase per step, quote age limit 120 s, bar age limit 5400 s.
+- Full reductions are always allowed; stale quotes or bars block all orders; invalid equity
+  blocks all orders. Once latched, the drawdown kill switch approves liquidation only; clearing it
+  requires an explicit new risk state for the account, not an automatic retry.
+- Verify: `uv run desk paper status` / `uv run desk report daily` (risk section), and
+  `uv run pytest tests/test_risk.py` (vol targeting, limits, order ramp, staleness, daily-loss
+  reset, latching kill switch).
+
+### Component 8 - Paper trading simulation
+
+- `paper/broker.py` simulates fills only. Buys fill at the public ask, sells at the public bid,
+  with the same fee/slippage/impact model; no exchange order method exists in the broker.
+- `paper/trader.py` starts only from strategies whose current status is `validated` and whose
+  latest validation for the matching symbol, exchange, and timeframe passed (highest holdout
+  Sharpe when several qualify). An old passing row is ignored after a newer failure or a
+  demotion. Open positions keep their stored strategy so exits still work, and new entries
+  never use an unvalidated strategy. Positions are marked at mid, sized through the
+  independent risk manager, and paper accounts, positions, orders, fills, realized trades,
+  equity snapshots, and risk decisions are recorded. A cycle aborts if a held symbol has no
+  fresh public ticker; the trader respects the 1% rebalance tolerance and $5 minimum notional,
+  and executes risk-approved liquidation when the kill switch latches.
+- ML paper eligibility: a validated ML strategy must resolve its frozen `ml_models` artifact
+  from its latest validation (or latest stored artifact for managing an open position). The
+  artifact's strategy/symbol/exchange/timeframe must match, and `trained_end_ts` must be
+  strictly before the latest bar. Missing, mismatched, or stale artifacts produce an error in
+  the cycle signals and block orders. Paper trading never retrains on holdout or live rows.
+- `desk paper run` refreshes the last 3 days of public candles and funding before each cycle
+  (`--refresh-days N`, or `--no-refresh` to rely on previously stored data), so the bar-age
+  guard keeps receiving new closed bars during a long-running paper session.
+- Paper prices come from public top-of-book quotes plus the latest closed bar for impact
+  reference. This is an approximation of fills and is labelled simulated everywhere.
+- Verify: `uv run desk paper init`, `uv run desk paper step`, `uv run desk paper status`,
+  `uv run desk paper run --interval 300`, and `uv run pytest tests/test_paper.py`.
+
+### Component 9 - Telegram notifications
+
+- `notify/telegram.py` sends plain-text messages through the Telegram Bot API using only
+  `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` from the environment. Without both variables it
+  records the message in the local `notifications` table as `dry_run` instead of sending.
+- Messages are truncated to 4000 characters; the token is never written to DuckDB, printed, or
+  included in error text. Paper fills and the daily report use the same notifier.
+- Verify: `uv run desk notify test` (dry-run by default), `uv run pytest tests/test_notify.py`
+  (dry-run outbox, truncation, injected transport success/failure, secret-safe errors).
+- Live Telegram delivery requires your own bot token and chat ID and was **not** verified here
+  because no credentials were configured. Set both variables and run `uv run desk notify test`
+  to check; a failed send is recorded with status `failed`.
+
+### Component 10 - Automated daily research reports
+
+- `pipeline.py` runs: public data fetch -> anomaly detection -> news/sentiment ingest ->
+  research (generate, train screen, holdout validation) -> paper step -> daily report ->
+  notification. Data or paper step failures are captured in the run summary and recorded
+  errors; the report is still written so the state stays visible.
+- `reports/daily.py` writes `reports/daily_<YYYY-MM-DD>.md` from DuckDB only, filtered by a
+  data cutoff, and records a `report_runs` row. The cutoff is applied to candles, funding,
+  tickers, anomalies, news, strategies, experiments, validations, the paper account, equity
+  snapshots, positions, orders, fills, realized trades, and risk rows, so a backdated report
+  does not show records created after its cutoff. Sections: executive summary, market data
+  with provenance, anomalies, news and sentiment, strategy research and validation, paper
+  trading, risk controls, and method/limitations/safety. Empty sections say so explicitly;
+  missing values render as `n/a`.
+- `desk daily [--include-ml]` runs the pipeline once. `desk schedule --at 06:00` blocks and
+  runs it each day at the chosen UTC time (`next_run_utc_ms` handles day rollover); an OS task
+  scheduler can call `desk daily` instead. `desk serve` starts the read-only HTTP dashboard
+  and, with `--schedule-at`, runs the same scheduler in a background thread (used by the
+  Dockerfile). The dashboard exposes `/healthz`, `/api/status`, `/report`, and `/`.
+- Verify: `uv run desk daily`, open `reports/daily_<date>.md`, check `uv run desk status` and
+  the `report_runs` table; `uv run pytest tests/test_reports.py tests/test_cli_pipeline.py`
+  (empty sections, populated sections, cutoff hiding future rows, pipeline order, error
+  capture, dry-run notification, CLI commands).
+
+## 3. Data model (DuckDB)
+
+| Area | Tables |
+| --- | --- |
+| Market data | `candles`, `funding_rates`, `tickers`, `ingestion_runs`, `data_quality` |
+| Research inputs | `anomalies`, `news_articles`, `sentiment_buckets` |
+| Strategies and experiments | `strategies`, `experiments`, `backtest_results`, `equity_curves`, `trades`, `validations`, `ml_models` |
+| Risk | `risk_decisions`, `risk_events` |
+| Paper trading | `paper_accounts`, `paper_positions`, `paper_orders`, `paper_fills`, `paper_trades`, `paper_equity` |
+| Outputs | `notifications`, `report_runs` |
+
+`experiments.kind` distinguishes `generation`, `train_selection`, `validation_holdout`,
+`research_run`, `backtest` (exploratory in-sample), and `paper`. Experiments are append-only:
+nothing updates historical training, validation, or paper records. Dataset fingerprints
+(`datasets.frame_fingerprint`) cover price/volume/time columns plus merged `funding_rate`,
+`news_sentiment`, and `news_count` inputs, and are stored with cost/risk configs for each run.
+
+## 4. Look-ahead and honesty controls
+
+- Only closed bars are stored; features at bar `i` use data through bar `i` close; trades
+  execute at bar `i+1` open.
+- Funding and sentiment are merged on availability timestamps, never event timestamps alone.
+  News buckets only become usable after `max(published_at, first fetched_at)`.
+- Holdout rows are never used for selection. Selection ranks candidates by training Sharpe
+  after a minimum training trade count; the holdout is evaluated once, flat-start.
+- ML causality: features come from the causal feature frame; labels for a fit use only bars
+  whose exit is before the fit boundary; the training screen refits walk-forward; the holdout
+  model trains once on the training window only; paper uses the frozen stored artifact and
+  rejects artifacts whose training window reaches the latest bar.
+- Costs are applied on every simulated trade, including the buy-and-hold benchmark.
+- A strategy becomes `validated` only when every pre-declared gate passes; otherwise it is
+  `not_validated`/`candidate` and paper trading ignores it.
+- Report sections only show numbers read from DuckDB; if there is no data, the section says
+  so. No result is hard-coded.
+
+## 5. Setup and routine verification
+
+```bash
+uv sync --extra dev
+uv run pytest                                  # offline suite (network tests skip)
+RUN_NETWORK_TESTS=1 uv run pytest tests/test_network.py   # live public OKX check (Git Bash)
+uv run desk init
+uv run desk data fetch
+uv run desk data verify
+uv run desk news fetch
+uv run desk anomalies detect
+uv run desk daily                               # full pipeline (add --include-ml for ML comparison)
+uv run desk serve --port 8000                    # read-only dashboard at http://127.0.0.1:8000
+uv run desk status
+uv run desk report daily
+```
+
+On PowerShell, set `$env:RUN_NETWORK_TESTS = "1"` before the live test. Without `uv`, use
+`.venv/Scripts/python.exe -m pytest` and `-m crypto_desk.cli` on Windows, or
+`.venv/bin/python` on POSIX.
+
+Useful inspection queries (via Python or DuckDB CLI) include
+`SELECT kind, COUNT(*) FROM experiments GROUP BY kind`, `SELECT * FROM validations`, and
+`SELECT * FROM notifications ORDER BY created_at DESC`.
+
+## 6. Configuration and limitations
+
+Environment variables: `DESK_DATA_DIR` (default `data`), `DESK_REPORT_DIR` (default `reports`),
+`DESK_EXCHANGE` (`okx`), `DESK_FUNDING_EXCHANGE` (`okx`), `DESK_SYMBOLS`,
+`DESK_TIMEFRAME`, `DESK_HISTORY_DAYS`, `DESK_FUNDING_DAYS`, `TELEGRAM_BOT_TOKEN`,
+`TELEGRAM_CHAT_ID`. Only Telegram uses credentials; no exchange keys are read anywhere.
+
+Known limits:
+
+- Public OKX spot and linear-swap funding are the default venue; other venues may have gaps,
+  geo-blocks, or different funding symbol conventions. `data verify` and `data quality` expose
+  data problems instead of hiding them.
+- Long-only spot research; funding and basis are inputs/signals, not directly traded
+  instruments in the backtest.
+- The sentiment model is a transparent lexicon baseline, not a trained language model. RSS
+  feeds only expose recent items, so news history starts at the first fetch.
+- Paper fills use public top-of-book bid/ask plus costs and the last closed bar's volume for
+  impact; queue position, partial fills, and exchange outages are not modelled.
+- The ML generator is a deliberately small, deterministic logistic baseline, not a deep model;
+  it is optional and must pass the same gates as rule templates to reach paper trading.
+- Backtest and validation results describe historical data with simulated costs. They are not
+  predictions or financial advice. No claim of profitability is made.
+- No real orders and no funded accounts: the code has no exchange order methods and the paper
+  broker only writes to DuckDB. Telegram live delivery needs your own credentials.

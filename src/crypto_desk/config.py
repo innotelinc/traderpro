@@ -1,0 +1,97 @@
+"""Desk configuration. Only public endpoints and paper-trading settings live here."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+DEFAULT_SYMBOLS: tuple[str, ...] = ("BTC/USDT", "ETH/USDT", "SOL/USDT")
+
+# Public RSS feeds checked during development. Each feed is fetched independently;
+# one failing feed does not stop the others.
+DEFAULT_NEWS_FEEDS: tuple[tuple[str, str], ...] = (
+    ("cointelegraph", "https://cointelegraph.com/rss"),
+    ("decrypt", "https://decrypt.co/feed"),
+    ("bitcoinmagazine", "https://bitcoinmagazine.com/feed"),
+    ("theblock", "https://www.theblock.co/rss.xml"),
+    ("investing_crypto", "https://www.investing.com/rss/news_301.rss"),
+)
+
+
+@dataclass(frozen=True)
+class CostConfig:
+    """Realistic spot costs. OKX's public market metadata lists 15 bps base taker fee."""
+
+    fee_bps: float = 15.0
+    slippage_bps: float = 5.0
+    impact_coeff_bps: float = 25.0
+    max_impact_bps: float = 100.0
+
+
+@dataclass(frozen=True)
+class ValidationConfig:
+    holdout_fraction: float = 0.30
+    min_train_bars: int = 300
+    min_holdout_bars: int = 200
+    min_train_trades: int = 5
+    min_oos_trades: int = 3
+    min_oos_sharpe: float = 0.5
+    max_oos_drawdown: float = 0.20
+    engine_rel_tol: float = 1e-9
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: Path = field(default_factory=lambda: Path("data"))
+    report_dir: Path = field(default_factory=lambda: Path("reports"))
+    exchange: str = "okx"
+    funding_exchange: str = "okx"
+    symbols: tuple[str, ...] = DEFAULT_SYMBOLS
+    timeframe: str = "1h"
+    history_days: int = 90
+    funding_days: int = 120
+    news_feeds: tuple[tuple[str, str], ...] = DEFAULT_NEWS_FEEDS
+    costs: CostConfig = field(default_factory=CostConfig)
+    validation: ValidationConfig = field(default_factory=ValidationConfig)
+    paper_account_id: str = "paper-main"
+    paper_starting_cash: float = 10_000.0
+    vol_lookback_bars: int = 720
+    max_quote_age_seconds: float = 120.0
+    max_bar_age_seconds: float = 5400.0
+    min_trade_notional: float = 5.0
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "desk.duckdb"
+
+    @property
+    def funding_symbols(self) -> tuple[str, ...]:
+        out = []
+        for symbol in self.symbols:
+            base, quote = symbol.split("/")
+            out.append(f"{base}/{quote}:{quote}")
+        return tuple(out)
+
+    def ensure_dirs(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        base = cls()
+        data_dir = Path(os.environ.get("DESK_DATA_DIR", str(base.data_dir)))
+        report_dir = Path(os.environ.get("DESK_REPORT_DIR", str(base.report_dir)))
+        symbols_raw = os.environ.get("DESK_SYMBOLS", "")
+        symbols = tuple(s.strip().upper() for s in symbols_raw.split(",") if s.strip()) or base.symbols
+        return replace(
+            base,
+            data_dir=data_dir,
+            report_dir=report_dir,
+            exchange=os.environ.get("DESK_EXCHANGE", base.exchange).lower(),
+            funding_exchange=os.environ.get("DESK_FUNDING_EXCHANGE", base.funding_exchange).lower(),
+            symbols=symbols,
+            timeframe=os.environ.get("DESK_TIMEFRAME", base.timeframe),
+            history_days=int(os.environ.get("DESK_HISTORY_DAYS", str(base.history_days))),
+            funding_days=int(os.environ.get("DESK_FUNDING_DAYS", str(base.funding_days))),
+        )
