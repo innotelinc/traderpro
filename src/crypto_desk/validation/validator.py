@@ -93,6 +93,7 @@ def validate_strategy(
     holdout = frame.iloc[split_idx:].reset_index(drop=True)
     if holdout.empty or train.empty:
         raise ValueError("Train and holdout must both be non-empty")
+    train_hash = frame_fingerprint(train)
 
     ml_model = None
     ml_model_id: str | None = None
@@ -166,6 +167,17 @@ def validate_strategy(
     selection_payload.setdefault("family", family)
     selection_payload.setdefault("template", spec.template)
 
+    if ml_model is not None:
+        ml_model_id = save_ml_model(
+            db,
+            model=ml_model,
+            spec=spec,
+            symbol=symbol,
+            exchange=exchange,
+            timeframe=timeframe,
+            split_ts=int(holdout["ts"].iloc[0]),
+            dataset_hash=train_hash,
+        )
     experiment_id = record_backtest(
         db,
         vec,
@@ -189,17 +201,6 @@ def validate_strategy(
         dataset_hash=frame_fingerprint(holdout),
         notes=notes or f"Holdout validation for {spec.strategy_id} on {symbol}",
     )
-    if ml_model is not None:
-        ml_model_id = save_ml_model(
-            db,
-            model=ml_model,
-            spec=spec,
-            symbol=symbol,
-            exchange=exchange,
-            timeframe=timeframe,
-            split_ts=int(holdout["ts"].iloc[0]),
-            dataset_hash=frame_fingerprint(holdout),
-        )
 
     validation_id = new_id("val")
     metrics_payload = {

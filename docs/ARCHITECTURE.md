@@ -171,10 +171,13 @@ Module layout:
   exchange, and timeframe must have passed.
 - ML validation: the training screen uses walk-forward refits on strictly earlier training
   rows (`train_signals`). The holdout uses one frozen model fitted on the training window only
-  (`holdout_signals`): labels use next-open entry and `horizon`-bar exit, labels ending past
-  the train boundary are excluded, and the model must have `trained_end_ts < first_holdout_ts`.
-  The fitted artifact is stored in `ml_models` and linked from validation `metrics_json`.
-  ML candidates go through the identical gate list, pass/fail logic, and status demotion.
+  (`holdout_signals`): labels use next-open entry and `horizon`-bar exit, and labels whose exit
+  bar is past the training window are excluded. `trained_end_ts` is the last training feature
+  bar and `label_end_ts` is the close time of the last label exit bar; the model must have
+  `trained_end_ts < first_holdout_ts` and `label_end_ts <= first_holdout_ts`. The fitted
+  artifact is stored in `ml_models` with the training dataset fingerprint, linked from the
+  holdout experiment config and validation `metrics_json`. ML candidates go through the
+  identical gate list, pass/fail logic, and status demotion.
 - Two-family comparison: when ML is enabled, `research.py` selects the best eligible rule
   candidate and the best eligible ML candidate separately on training metrics, then validates
   both on the same holdout split. The report compares Rule and ML rows side by side.
@@ -213,11 +216,14 @@ Module layout:
   equity snapshots, and risk decisions are recorded. A cycle aborts if a held symbol has no
   fresh public ticker; the trader respects the 1% rebalance tolerance and $5 minimum notional,
   and executes risk-approved liquidation when the kill switch latches.
-- ML paper eligibility: a validated ML strategy must resolve its frozen `ml_models` artifact
-  from its latest validation (or latest stored artifact for managing an open position). The
-  artifact's strategy/symbol/exchange/timeframe must match, and `trained_end_ts` must be
-  strictly before the latest bar. Missing, mismatched, or stale artifacts produce an error in
-  the cycle signals and block orders. Paper trading never retrains on holdout or live rows.
+- ML paper eligibility: a validated ML strategy must resolve the frozen `ml_models` artifact
+  referenced by its latest validation; an open position may use the latest stored artifact.
+  The artifact must match strategy/symbol/exchange/timeframe, model type, code version,
+  feature schema, parameter shapes, hyperparameters, and validation split, and its data hash
+  must be present. `trained_end_ts` must be strictly before the latest bar, `label_end_ts` must
+  not be after the latest bar, and labels must not reach past the validation split. Missing,
+  mismatched, malformed, or stale artifacts produce an error in the cycle signals and block
+  orders. Paper trading never retrains on holdout or live rows.
 - `desk paper run` refreshes the last 3 days of public candles and funding before each cycle
   (`--refresh-days N`, or `--no-refresh` to rely on previously stored data), so the bar-age
   guard keeps receiving new closed bars during a long-running paper session.

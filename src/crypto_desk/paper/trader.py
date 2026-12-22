@@ -20,6 +20,7 @@ from ..strategies.ml import (
     is_ml_template,
     latest_ml_model_id,
     load_ml_model,
+    ml_artifact_problem,
     ml_model_id_from_validation,
     predict_ml_signals,
 )
@@ -233,12 +234,17 @@ class PaperTrader:
     def _ml_model_artifact(
         self, symbol: str, spec: StrategySpec, meta: dict[str, Any] | None
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """Resolve the frozen ML artifact from the validation or the latest stored one."""
+        """Resolve the frozen ML artifact bound to the selected validation."""
         if not is_ml_template(spec.template):
             return None, None
         validation = (meta or {}).get("validation")
-        model_id = ml_model_id_from_validation(validation) if validation is not None else None
-        if not model_id:
+        validation_split_ts = None
+        if validation is not None:
+            model_id = ml_model_id_from_validation(validation)
+            if not model_id:
+                return None, None
+            validation_split_ts = validation.get("split_ts")
+        else:
             model_id = latest_ml_model_id(
                 self.db, spec.strategy_id, symbol, self.settings.exchange, self.settings.timeframe
             )
@@ -248,12 +254,14 @@ class PaperTrader:
             artifact = load_ml_model(self.db, model_id)
         except (KeyError, ValueError, TypeError, json.JSONDecodeError):
             return None, None
-        if (
-            artifact.get("strategy_id") != spec.strategy_id
-            or artifact.get("symbol") != symbol
-            or artifact.get("exchange") != self.settings.exchange
-            or artifact.get("timeframe") != self.settings.timeframe
-        ):
+        if ml_artifact_problem(
+            artifact,
+            spec=spec,
+            symbol=symbol,
+            exchange=self.settings.exchange,
+            timeframe=self.settings.timeframe,
+            validation_split_ts=validation_split_ts,
+        ) is not None:
             return None, None
         return artifact, model_id
 
@@ -363,6 +371,13 @@ class PaperTrader:
                     artifact_error = "missing or mismatched ML model artifact"
                 elif int(model_artifact["model"].trained_end_ts) >= last_ts:
                     artifact_error = "ML model training window is not strictly before the latest bar"
+                elif int(model_artifact["model"].label_end_ts) > last_ts:
+                    artifact_error = "ML model labels are not known before the latest bar"
+                elif (
+                    int(model_artifact["model"].label_end_ts) < int(model_artifact["model"].trained_end_ts)
+                    or int(model_artifact["model"].label_end_ts) > int(model_artifact["split_ts"])
+                ):
+                    artifact_error = "ML model training labels reach past the validation split"
                 if artifact_error is not None:
                     signal_details[symbol] = {
                         "strategy_id": spec.strategy_id,
@@ -380,12 +395,29 @@ class PaperTrader:
                     continue
             cache_key = (symbol, spec.strategy_id, last_ts, ml_model_id or "")
             if cache_key not in self._signal_cache:
-                if model_artifact is not None:
-                    sig_series = predict_ml_signals(
-                        frame, model_artifact["model"], float(spec.params.get("prob_threshold", 0.5))
-                    )
-                else:
-                    sig_series = generate_signals(frame, spec)
+                try:
+                    if model_artifact is not None:
+                        sig_series = predict_ml_signals(
+                            frame, model_artifact["model"], float(spec.params.get("prob_threshold", 0.5))
+                        )
+                    else:
+                        sig_series = generate_signals(frame, spec)
+                except Exception as exc:  # noqa: BLE001 - artifact failure must block, not crash the cycle
+                    if not is_ml_template(spec.template):
+                        raise
+                    signal_details[symbol] = {
+                        "strategy_id": spec.strategy_id,
+                        "validation_id": (meta or {}).get("validation_id"),
+                        "source": (meta or {}).get("source"),
+                        "ml_model_id": ml_model_id,
+                        "signal": 0.0,
+                        "signal_ts": last_ts,
+                        "bar_close_ts": last_ts + tf_ms,
+                        "bar_age_seconds": None,
+                        "error": f"ML prediction failed: {type(exc).__name__}: {exc}",
+                    }
+                    bar_ages.append(float(self.policy.max_bar_age_seconds) + 1.0)
+                    continue
                 self._signal_cache[cache_key] = 1.0 if float(sig_series.iloc[-1]) >= 0.5 else 0.0
             signal = self._signal_cache[cache_key]
             close_ts = last_ts + tf_ms

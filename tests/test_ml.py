@@ -11,13 +11,14 @@ import pytest
 
 from crypto_desk.config import Settings
 from crypto_desk.db import CANDLE_COLUMNS
-from crypto_desk.datasets import load_feature_frame
+from crypto_desk.datasets import frame_fingerprint, load_feature_frame
 from crypto_desk.paper.trader import PaperTrader, latest_passed_validation
 from crypto_desk.research import run_research
 from crypto_desk.reports.daily import generate_daily_report
 from crypto_desk.strategies.features import build_features
 from crypto_desk.strategies.generator import build_candidates, generate_and_register
 from crypto_desk.strategies.ml import (
+    CODE_VERSION,
     ML_FEATURES,
     fit_ml_model,
     holdout_signals,
@@ -135,9 +136,9 @@ def test_ml_holdout_fits_only_on_train_and_is_frozen_before_holdout():
     holdout = features.iloc[630:].reset_index(drop=True)
     model = fit_ml_model(train, spec)
     holdout_first_ts = int(holdout["ts"].iloc[0])
-    assert model.trained_end_ts < holdout_first_ts
+    assert model.trained_end_ts < model.label_end_ts <= holdout_first_ts
+    assert model.label_end_ts == holdout_first_ts
     assert model.trained_end_ts <= int(train["ts"].iloc[-1])
-    assert model.label_end_ts == model.trained_end_ts
     assert model.n_train_bars == len(train)
     # Labels must end before the fit boundary: last training row has no label.
     assert model.hyperparams["horizon"] == 4
@@ -187,12 +188,16 @@ def test_ml_validator_stores_artifact_and_uses_same_gates_as_rules(db):
     model_id = ml_result["ml_model_id"]
     assert model_id is not None and ml_result["ml_error"] is None
     row = db.query("SELECT * FROM ml_models WHERE model_id = ?", [model_id]).iloc[0]
-    assert int(row["trained_end_ts"]) < int(row["split_ts"])
+    assert int(row["trained_end_ts"]) < int(row["label_end_ts"]) <= int(row["split_ts"])
     assert int(row["split_ts"]) == ml_result["split_ts"]
-    assert int(row["split_ts"]) <= int(row["trained_end_ts"]) + H
     assert row["strategy_id"] == ml_spec.strategy_id
+    assert row["code_version"] == CODE_VERSION
+    train_slice = features[features["ts"] < ml_result["split_ts"]].reset_index(drop=True)
+    assert row["dataset_hash"] == frame_fingerprint(train_slice)
     artifact = load_ml_model(db, model_id)
     assert artifact["model"].weights == load_ml_model(db, model_id)["model"].weights
+    exp_row = db.query("SELECT * FROM experiments WHERE experiment_id = ?", [ml_result["experiment_id"]]).iloc[0]
+    assert json.loads(exp_row["config_json"])["ml_model_id"] == model_id
 
     val_row = db.query("SELECT * FROM validations WHERE validation_id = ?", [ml_result["validation_id"]]).iloc[0]
     metrics = json.loads(val_row["metrics_json"])
@@ -229,15 +234,12 @@ def test_ml_research_keeps_rule_baseline_and_validates_both_families(tmp_path, d
     assert result["summary"]["n_candidates"] == 16
     assert result["generation"]["templates"] == {"ma_cross": 12, ML_TEMPLATE: 4}
     families = [v["family"] for v in result["validations"]]
-    assert len(families) == len(set(families))
-    assert set(families).issubset({"rule", "ml"})
-    assert "rule" in result["symbols"]["BTC/USDT"]["families"]
-    assert "ml" in result["symbols"]["BTC/USDT"]["families"]
-    if len(result["validations"]) == 2:
-        assert result["validations"][0]["split_ts"] == result["validations"][1]["split_ts"]
-        assert result["validations"][0]["experiment_id"] != result["validations"][1]["experiment_id"]
-        gate_sets = [[g["name"] for g in v["gates"]] for v in result["validations"]]
-        assert gate_sets[0] == gate_sets[1]
+    assert len(families) == 2 and set(families) == {"rule", "ml"}
+    assert set(result["symbols"]["BTC/USDT"]["families"]) == {"rule", "ml"}
+    assert result["validations"][0]["split_ts"] == result["validations"][1]["split_ts"]
+    assert result["validations"][0]["experiment_id"] != result["validations"][1]["experiment_id"]
+    gate_sets = [[g["name"] for g in v["gates"]] for v in result["validations"]]
+    assert gate_sets[0] == gate_sets[1]
     for v in result["validations"]:
         assert v["passed"] == all(g["passed"] for g in v["gates"])
         if v["family"] == "ml":
@@ -382,6 +384,49 @@ def test_ml_paper_blocks_when_artifact_missing_mismatched_or_not_before_latest_b
     assert detail["signal"] == 0.0
     assert "missing or mismatched ML model artifact" in detail["error"]
     assert missing["fills"] == [] and missing["orders"] == []
+
+
+def test_ml_paper_blocks_tampered_or_unbound_ml_artifact(tmp_path, db):
+    settings, spec, frame, model, model_id, validation_id, now0, prices = _ml_paper_setup(tmp_path, db)
+    client = FakeMarket(prices)
+    original = db.query("SELECT * FROM ml_models WHERE model_id = ?", [model_id]).iloc[0]
+
+    # A different feature/code version must not be applied silently.
+    db.execute("UPDATE ml_models SET code_version = 'old' WHERE model_id = ?", [model_id])
+    blocked = PaperTrader(settings, db, market_client=client).step(now_ms=now0)
+    detail = blocked["signals"]["BTC/USDT"]
+    assert detail["signal"] == 0.0
+    assert "missing or mismatched ML model artifact" in detail["error"]
+    assert blocked["fills"] == [] and blocked["orders"] == []
+
+    # Malformed persisted weights are rejected before prediction.
+    db.execute(
+        "UPDATE ml_models SET code_version = ?, weights_json = ? WHERE model_id = ?",
+        [original["code_version"], json.dumps([0.0]), model_id],
+    )
+    malformed = PaperTrader(settings, db, market_client=client).step(now_ms=now0)
+    detail = malformed["signals"]["BTC/USDT"]
+    assert detail["signal"] == 0.0
+    assert "missing or mismatched ML model artifact" in detail["error"]
+    assert malformed["fills"] == [] and malformed["orders"] == []
+
+    # A validation without a model id must not fall back to an older stored artifact.
+    db.execute(
+        "UPDATE ml_models SET weights_json = ? WHERE model_id = ?",
+        [original["weights_json"], model_id],
+    )
+    val_row = db.query("SELECT * FROM validations WHERE validation_id = ?", [validation_id]).iloc[0]
+    metrics = json.loads(val_row["metrics_json"])
+    metrics["ml_model_id"] = None
+    db.execute(
+        "UPDATE validations SET metrics_json = ? WHERE validation_id = ?",
+        [json.dumps(metrics), validation_id],
+    )
+    unbound = PaperTrader(settings, db, market_client=client).step(now_ms=now0)
+    detail = unbound["signals"]["BTC/USDT"]
+    assert detail["signal"] == 0.0
+    assert "missing or mismatched ML model artifact" in detail["error"]
+    assert unbound["fills"] == [] and unbound["orders"] == []
 
 
 def test_ml_paper_revoked_when_latest_validation_fails(tmp_path, db):

@@ -26,5 +26,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8000') + '/healthz', timeout=4)"
 
 # Read-only dashboard + daily UTC scheduler (public data, simulated paper trading only).
-# First start runs one pipeline pass so the dashboard has a report; later starts schedule at 06:00 UTC.
-CMD ["sh", "-c", "exec desk serve --run-now"]
+# First start runs one pipeline pass with the Rule baseline and optional ML comparison so the
+# dashboard has both families; later runs schedule at 06:00 UTC. Use `desk serve --run-now`
+# as a custom command to run the rule-only baseline.
+CMD ["sh", "-c", "exec desk serve --run-now --include-ml"]

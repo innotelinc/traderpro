@@ -208,6 +208,10 @@ def fit_ml_model(train_frame: pd.DataFrame, spec: StrategySpec) -> MLModel:
         raise ValueError("ML training frame has invalid ts/open/close values")
     if (open_ <= 0).any() or (close <= 0).any():
         raise ValueError("ML training frame prices must be positive")
+    ts_diffs = np.diff(ts)
+    if ts_diffs.size == 0 or np.any(ts_diffs <= 0):
+        raise ValueError("ML training timestamps must be strictly increasing")
+    tf_ms = int(np.median(ts_diffs))
 
     idx = np.arange(n)
     labels = np.full(n, np.nan, dtype=float)
@@ -276,7 +280,8 @@ def fit_ml_model(train_frame: pd.DataFrame, spec: StrategySpec) -> MLModel:
             if float(np.max(np.abs(step))) < 1e-8:
                 break
 
-    last_label_index = int(sample_idx.max() + horizon)
+    last_sample_index = int(sample_idx.max())
+    last_label_index = last_sample_index + horizon
     hyperparams = {
         "horizon": horizon,
         "prob_threshold": threshold,
@@ -297,8 +302,8 @@ def fit_ml_model(train_frame: pd.DataFrame, spec: StrategySpec) -> MLModel:
         weights=tuple(float(v) for v in weights),
         constant_probability=constant_probability,
         trained_start_ts=int(ts[sample_idx.min()]),
-        trained_end_ts=int(ts[last_label_index]),
-        label_end_ts=int(ts[last_label_index]),
+        trained_end_ts=int(ts[last_sample_index]),
+        label_end_ts=int(ts[last_label_index] + tf_ms),
         n_samples=int(len(sample_idx)),
         n_train_bars=int(n),
         positive_rate=positive_rate,
@@ -371,7 +376,7 @@ def holdout_signals(
         return generate_rule_signals(holdout_frame, spec), None
     model = fit_ml_model(train_frame, spec)
     first_holdout_ts = int(pd.to_numeric(holdout_frame["ts"], errors="coerce").iloc[0])
-    if not (model.trained_end_ts < first_holdout_ts):
+    if not (model.trained_end_ts < first_holdout_ts and model.label_end_ts <= first_holdout_ts):
         raise ValueError("ML model training labels reach into the holdout window")
     signal = predict_ml_signals(holdout_frame, model, float(spec.params["prob_threshold"]))
     return signal, model
@@ -408,7 +413,7 @@ def save_ml_model(
     split_ts: int,
     dataset_hash: str | None,
 ) -> str:
-    if not (model.trained_end_ts < int(split_ts)):
+    if not (model.trained_end_ts < int(split_ts) and model.label_end_ts <= int(split_ts)):
         raise ValueError("Refusing to store an ML model whose training labels reach the holdout")
     model_id = new_id("ml")
     row = {
@@ -471,6 +476,82 @@ def load_ml_model(db: Database, model_id: str) -> dict[str, Any]:
     return row
 
 
+def ml_artifact_problem(
+    artifact: dict[str, Any],
+    *,
+    spec: StrategySpec,
+    symbol: str,
+    exchange: str,
+    timeframe: str,
+    validation_split_ts: int | None = None,
+) -> str | None:
+    """Return why a frozen ML artifact is not usable, or None when it is valid."""
+    if not isinstance(artifact, dict) or not isinstance(artifact.get("model"), MLModel):
+        return "missing or malformed model payload"
+    model = artifact["model"]
+    if (
+        artifact.get("strategy_id") != spec.strategy_id
+        or artifact.get("symbol") != symbol
+        or artifact.get("exchange") != exchange
+        or artifact.get("timeframe") != timeframe
+    ):
+        return "artifact scope does not match strategy, symbol, exchange, or timeframe"
+    if artifact.get("model_type") != MODEL_TYPE or model.model_type != MODEL_TYPE:
+        return "unsupported ML model type"
+    if artifact.get("code_version") != CODE_VERSION:
+        return "ML artifact code version mismatch"
+    k = len(ML_FEATURES)
+    if tuple(model.feature_names) != ML_FEATURES or int(artifact.get("n_features") or 0) != k:
+        return "ML feature schema mismatch"
+    if (
+        len(model.weights) != k + 1
+        or len(model.medians) != k
+        or len(model.means) != k
+        or len(model.stds) != k
+    ):
+        return "ML artifact parameter shape mismatch"
+    if any(
+        not np.isfinite(np.asarray(values, dtype=float)).all()
+        for values in (model.weights, model.medians, model.means, model.stds)
+    ):
+        return "ML artifact contains non-finite parameters"
+    if np.any(np.asarray(model.stds, dtype=float) <= 0.0):
+        return "ML artifact has non-positive feature scales"
+    if model.constant_probability is not None and not (
+        math.isfinite(model.constant_probability) and 0.0 <= model.constant_probability <= 1.0
+    ):
+        return "ML artifact constant probability is invalid"
+    hyper = model.hyperparams
+    if not isinstance(hyper, dict):
+        return "ML artifact hyperparameters are malformed"
+    try:
+        horizon_ok = int(hyper.get("horizon")) == int(spec.params.get("horizon"))
+        threshold_ok = math.isclose(
+            float(hyper.get("prob_threshold")),
+            float(spec.params.get("prob_threshold")),
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        )
+    except (TypeError, ValueError):
+        return "ML artifact hyperparameters are malformed"
+    if not horizon_ok or not threshold_ok:
+        return "ML artifact hyperparameters do not match the selected strategy"
+    if not artifact.get("dataset_hash"):
+        return "ML artifact has no training dataset hash"
+    try:
+        split_ts_int = int(artifact.get("split_ts"))
+    except (TypeError, ValueError):
+        return "ML artifact split timestamp is missing"
+    if validation_split_ts is not None:
+        try:
+            validation_split_int = int(validation_split_ts)
+        except (TypeError, ValueError):
+            return "validation split timestamp is invalid"
+        if split_ts_int != validation_split_int:
+            return "ML artifact split does not match the validation"
+    return None
+
+
 def ml_model_id_from_validation(row: Any) -> str | None:
     """Extract the persisted ML model id from a validation row/dict."""
     if row is None:
@@ -512,6 +593,7 @@ __all__ = [
     "holdout_signals",
     "latest_ml_model_id",
     "load_ml_model",
+    "ml_artifact_problem",
     "ml_feature_frame",
     "ml_model_id_from_validation",
     "model_summary",

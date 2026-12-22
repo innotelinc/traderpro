@@ -1,11 +1,13 @@
-# Deployment guide (GitHub, Coolify, DNS)
+# Deployment guide (GitHub, Coolify, DNS, NPM)
 
 Target:
 
-- Repository: `github.com/innotelinc/traderpro`
+- Repository: `https://github.com/innotelinc/traderpro` (public, branch `main`)
 - Coolify: `https://deploy.innotel.us` (behind Authentik SSO)
 - Domain: `https://trader.innotel.tech`
-- Runtime: the `Dockerfile` in the repository root; port `8000`; health check `GET /healthz`.
+- Runtime: the `Dockerfile` in the repository root; container port `8000`; health check `GET /healthz`.
+- Live topology: Coolify app `traderpro` on the `localhost` server, published on host port
+  `8797` (`8797:8000`), behind Nginx Proxy Manager (NPM) on `192.168.1.54`.
 
 This service is public-data research and simulated paper trading only. Do not add exchange API
 keys. Optional Telegram variables are `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
@@ -20,11 +22,15 @@ docker run --rm -p 8000:8000 \
 ```
 
 Open `http://127.0.0.1:8000/`; JSON status is `/api/status`; raw latest report is `/report`.
-Without Docker: `uv run desk serve --port 8000` (uses the local `data/` and `reports/`).
+Without Docker: `uv run desk serve --port 8000 --include-ml` (uses the local `data/` and
+`reports/`).
 
 The container starts the dashboard and runs one daily pipeline pass on first start
-(`desk serve --run-now`), then schedules the pipeline at `DESK_SCHEDULE_AT` (default `06:00`
-UTC). Set `DESK_SCHEDULE_AT=` to an empty value to disable the scheduler.
+(`desk serve --run-now --include-ml`), then schedules the pipeline at `DESK_SCHEDULE_AT`
+(default `06:00` UTC). This runs the Rule baseline and the optional ML candidates so both
+families are compared on the dashboard and report. Set `DESK_SCHEDULE_AT=` to an empty value
+to disable the scheduler. For a rule-only deployment, set the start command to
+`desk serve --run-now`.
 
 Environment variables:
 
@@ -39,62 +45,90 @@ Environment variables:
 | `DESK_SYMBOLS` | `BTC/USDT,ETH/USDT,SOL/USDT` | Research universe. |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | unset | Optional; without them alerts are local dry-run rows. |
 
-The first startup pipeline uses the rule baseline. To include the optional ML candidates in
-scheduled runs, set the container command to `desk serve --run-now --include-ml` (or add
-`--include-ml` in a custom start command in Coolify).
+ML candidates train causally on the training window only and use the same holdout gates and
+paper eligibility rules as the rule baseline. CLI commands still default to rule-only unless
+`--include-ml` is passed.
 
 ## 2. GitHub repository
 
-Create `innotelinc/traderpro` and push the local `main` branch:
+The public repository `innotelinc/traderpro` already exists with `main` as the deployment
+branch. Push updates to `main` (Coolify pulls the latest commit):
 
 ```bash
-git remote add origin https://github.com/innotelinc/traderpro.git
-git push -u origin main
+git push origin main
 ```
 
-Authentication needs a GitHub PAT or SSH key with `repo` access. Do not commit tokens.
+Use a GitHub PAT or SSH key with `repo` access for pushes. Do not commit tokens.
 
 ## 3. Coolify application
 
 1. Open `https://deploy.innotel.us` and log in through Authentik.
-2. Create a Project (for example `traderpro`), then add a Resource from a **Public/Private
-   Git Repository** pointing at `https://github.com/innotelinc/traderpro` (branch `main`).
-   For a private repo, add a GitHub source/app or deploy key in Coolify.
+2. Project `TraderPro` contains the application `traderpro`, built from
+   `https://github.com/innotelinc/traderpro` (branch `main`).
 3. Build pack: **Dockerfile** (path `/Dockerfile`). Port: `8000`.
 4. Health check: path `/healthz`, port `8000`.
-5. Persistent storage: mount two volumes:
+5. Persistent storage volumes:
    - `/app/data`
    - `/app/reports`
 6. Environment variables: keep defaults or set `DESK_SYMBOLS`, `TELEGRAM_*`; optional
    `DESK_SCHEDULE_AT=06:00`.
-7. Domain: add `https://trader.innotel.tech` in Coolify's Domains field and enable HTTPS.
+7. Ports mapping: set `8797:8000` in Coolify. Do not also enable Coolify's own Traefik
+   domain for this app; the host port is proxied by NPM.
 8. Deploy and watch logs for `Read-only dashboard` and the daily pipeline summary. Check
-   `https://trader.innotel.tech/healthz` and `https://trader.innotel.tech/api/status`.
+   `http://192.168.1.85:8797/healthz` and the public URL.
 
-## 4. DNS
+## 4. Nginx Proxy Manager
 
-`trader.innotel.tech` needs a DNS `A` record (and `AAAA` if the server has IPv6) pointing to
-the Coolify server IP. At the time of writing `deploy.innotel.us` resolves to `73.68.203.71`
-and `api.github.com/repos/innotelinc/traderpro` returned 404 (repo not created yet). Verify
-before changing DNS:
+Create or verify this proxy host in NPM (`https://proxy.innotel.us`):
+
+- Domain: `trader.innotel.tech`
+- Scheme: `http`
+- Forward hostname / IP: `192.168.1.85`
+- Forward port: `8797`
+- Block Common Exploits: enabled; Cache Assets: disabled
+- Access list: Public
+- SSL certificate: Custom Certificate `cerulean-innotel.tech-wildcard`
+  (`*.innotel.tech`, issued by Let's Encrypt, valid through Jan 23, 2027)
+- Force SSL: enabled; HTTP/2 Support: enabled
+
+`cashflow.innotel.tech` uses the same wildcard certificate and NPM pattern on port `8794`.
+After saving, NPM should show `Online` for `trader.innotel.tech`.
+
+## 5. DNS
+
+The `innotel.tech` zone is managed in Technitium via Cerulean (`https://cerulean.innotel.us`),
+not in Coolify. The record already exists:
+
+```text
+Type: A    Name: trader    Value: 73.68.203.71    TTL: 300
+```
+
+Verify from public DNS:
 
 ```bash
-nslookup -type=A deploy.innotel.us. 8.8.8.8
 nslookup -type=A trader.innotel.tech. 8.8.8.8
 ```
 
-If Coolify's server IP is unchanged, create:
+If the Coolify host public IP changes, update this A record and the NPM forward target/port if
+needed. The wildcard certificate is already installed in NPM, so no new certificate is needed
+for `trader.innotel.tech`.
 
-```text
-Type: A    Name: trader    Value: 73.68.203.71    TTL: auto/300
+## 6. Verify the deployment
+
+```bash
+curl -sS https://trader.innotel.tech/healthz
+curl -sS https://trader.innotel.tech/api/status
+curl -sS -o /dev/null -w '%{http_code}\n' https://trader.innotel.tech/
+curl -sS -o /dev/null -w '%{http_code}\n' https://trader.innotel.tech/report
 ```
 
-If Coolify uses a different IP or a proxy (Cloudflare), use the value Coolify shows for the
-domain. DNS changes require access to the `innotel.tech` zone; if the zone is not in Coolify,
-set the record at the DNS provider, then wait for propagation before issuing the certificate
-in Coolify.
+Expected: `/healthz` returns `{"service":"traderpro","status":"ok",...}`; `/api/status`
+returns HTTP 200 with `mode: "research_and_paper_only"` and `safety` text; `/` returns 200
+HTML; `/report` returns 200 Markdown. Coolify should show `running:healthy`. After the first
+ML-enabled pipeline completes, `/api/status` shows stored `ml_models` and latest validations
+for both `rule` and `ml` families.
 
-## 5. Safety boundary in production
+## 7. Safety boundary in production
 
 - No exchange API keys are needed or read. Do not add them to Coolify env vars.
 - The dashboard is read-only: only `GET`/`HEAD`; write methods return `405`.

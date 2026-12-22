@@ -87,10 +87,12 @@ train boundary are excluded), scored on the untouched holdout, and stored in `ml
 
 ## Deployment
 
-`Dockerfile` builds a Python 3.12 image that runs `desk serve --run-now` with port `8000`,
-health check `/healthz`, data volume `/app/data`, and report volume `/app/reports`. The
-optional scheduler runs the daily pipeline at `DESK_SCHEDULE_AT` (default `06:00` UTC).
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the Coolify and DNS steps.
+`Dockerfile` builds a Python 3.12 image that runs `desk serve --run-now --include-ml` with
+port `8000`, health check `/healthz`, data volume `/app/data`, and report volume
+`/app/reports`. The scheduler runs the daily pipeline at `DESK_SCHEDULE_AT` (default `06:00`
+UTC). The container enables the optional ML candidates so the Rule-vs-ML comparison is
+visible on the dashboard; use `desk serve --run-now` as a custom command for rule-only runs.
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the Coolify, NPM, and DNS steps.
 
 ## Telegram notifications
 

@@ -13,6 +13,7 @@ import pytest
 from crypto_desk.config import Settings
 from crypto_desk.reports.daily import generate_daily_report
 from crypto_desk.strategies.generator import generate_and_register
+from crypto_desk.strategies.specs import ML_TEMPLATE
 from crypto_desk.utils import json_dumps, new_id, utc_now_ms
 from crypto_desk.validation.validator import VALIDATION_COLUMNS
 from crypto_desk.web import create_server
@@ -93,20 +94,28 @@ def test_status_and_report_reflect_stored_rule_and_ml_validations(running_server
     assert body == report["markdown"]
     assert "Latest holdout validation per symbol and strategy family" in body
 
-    gen = generate_and_register(settings, db, templates=["ma_cross"], seed=1, max_candidates=1)
-    sid = gen["strategy_ids"][0]
-    db.execute("UPDATE strategies SET status = 'validated' WHERE strategy_id = ?", [sid])
+    rule_gen = generate_and_register(settings, db, templates=["ma_cross"], seed=1, max_candidates=1)
+    ml_gen = generate_and_register(settings, db, templates=[ML_TEMPLATE], seed=1, max_candidates=1)
+    rule_sid = rule_gen["strategy_ids"][0]
+    ml_sid = ml_gen["strategy_ids"][0]
+    db.execute(
+        "UPDATE strategies SET status = 'validated' WHERE strategy_id IN (?, ?)",
+        [rule_sid, ml_sid],
+    )
     now = utc_now_ms()
-    for family_template, symbol, passed in (("ma_cross", "BTC/USDT", True), (None, "ETH/USDT", False)):
+    for sid, passed, extra_metrics in (
+        (rule_sid, True, {}),
+        (ml_sid, False, {"ml_model_id": "ml_test_artifact"}),
+    ):
         db.insert_rows(
             "validations", VALIDATION_COLUMNS,
             [{
                 "validation_id": new_id("val"), "experiment_id": new_id("exp"),
-                "strategy_id": sid, "symbol": symbol, "exchange": "okx", "timeframe": "1h",
+                "strategy_id": sid, "symbol": "BTC/USDT", "exchange": "okx", "timeframe": "1h",
                 "split_ts": 1, "train_start_ts": 1, "train_end_ts": 2, "holdout_start_ts": 3,
                 "holdout_end_ts": 4, "n_candidates": 1, "passed": passed,
                 "gates_json": json_dumps([]),
-                "metrics_json": json_dumps({"holdout": {"total_return": 0.05, "sharpe": 1.2, "max_drawdown": 0.03, "trades_closed": 4, "benchmark_return": 0.01}}),
+                "metrics_json": json_dumps({"holdout": {"total_return": 0.05, "sharpe": 1.2, "max_drawdown": 0.03, "trades_closed": 4, "benchmark_return": 0.01}, **extra_metrics}),
                 "selection_json": "{}", "created_at": now + (1 if passed else 0),
             }],
         )
@@ -115,12 +124,15 @@ def test_status_and_report_reflect_stored_rule_and_ml_validations(running_server
     assert status["validations"]["total"] == 2 and status["validations"]["passed"] == 1
     latest = status["validations"]["latest"]
     assert [(v["symbol"], v["family"], v["passed"]) for v in latest] == [
-        ("BTC/USDT", "rule", True), ("ETH/USDT", "rule", False)
+        ("BTC/USDT", "ml", False), ("BTC/USDT", "rule", True)
     ]
+    assert latest[0]["ml_model_id"] == "ml_test_artifact"
     assert status["latest_report"]["report_date"] == report["report_date"]
 
     code, _, html_body = _get(f"{base}/")
     assert code == 200
-    assert sid in html_body and "PASS" in html_body and "FAIL" in html_body
-    assert "Family" in html_body and "RULE" in html_body
+    assert rule_sid in html_body and ml_sid in html_body
+    assert "PASS" in html_body and "FAIL" in html_body
+    assert "Family" in html_body
+    assert "<td>RULE</td>" in html_body and "<td>ML</td>" in html_body
     assert "<pre class=\"report\">" in html_body
