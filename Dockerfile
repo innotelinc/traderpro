@@ -13,7 +13,11 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 
-RUN pip install --no-cache-dir . && mkdir -p /app/data /app/reports
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir . \
+    && mkdir -p /app/data /app/reports
 
 VOLUME ["/app/data", "/app/reports"]
 EXPOSE 8000
