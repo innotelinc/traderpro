@@ -33,6 +33,7 @@
     researchReport: null,
     connections: null,
     connectionsMsg: null,
+    correlation: null,
     ticketPreview: null,
   };
   TP.state = state;
@@ -200,7 +201,7 @@
     const s = String(status || '').toLowerCase();
     let cls = 'badge-info';
     if (['ok', 'filled', 'approved', 'submitted', 'armed'].includes(s)) cls = 'badge-ok';
-    else if (['partial', 'open', 'would_rest', 'warn', 'paused'].includes(s)) cls = 'badge-warn';
+    else if (['partial', 'open', 'would_rest', 'warn', 'paused', 'unknown'].includes(s)) cls = 'badge-warn';
     else if (['error', 'rejected', 'failed', 'blocked', 'halted'].includes(s)) cls = 'badge-error';
     else if (['skipped', 'idle', 'not started', 'never run'].includes(s)) cls = 'badge-neutral';
     return '<span class="badge ' + cls + '">' + esc(status || 'unknown') + '</span>';
@@ -421,6 +422,14 @@
     }
     const tokenBtn = $('#token-btn');
     if (tokenBtn) tokenBtn.textContent = wa.allowed ? 'Admin token' : 'Unlock writes';
+    const unlockBtn = $('#live-unlock-btn');
+    if (unlockBtn) {
+      unlockBtn.textContent = live.armed ? (live.real_money ? 'Live armed' : 'Session armed') : 'Unlock live trading';
+      unlockBtn.className = 'btn ' + (live.armed ? 'btn-danger' : 'btn-ghost');
+      unlockBtn.title = live.submit_unlocked
+        ? 'Open the live trading unlock dialog for ' + (live.broker_label || 'the live broker')
+        : 'View the server settings needed to unlock live trading';
+    }
 
     const sniperCount = $('#nav-sniper-count');
     if (sniperCount) {
@@ -440,6 +449,7 @@
   async function reloadSummary() {
     const s = await api('/api/terminal/summary');
     state.summary = s;
+    if (TP.syncLiveClock) TP.syncLiveClock(s.live);
     applyShell();
     return s;
   }

@@ -12,9 +12,10 @@ What it does:
 - **Sniper scanner**: transparent rule-based grading for crypto spot, stocks/ETFs, and options
   underlyings (trend, RSI, ATR, volume, structure, spread, volatility). Each setup gets a grade
   (A+ to D), entry/stop/target plan, reward/risk, and position size.
-- **Options desk**: chain analytics for OKX crypto options and MarketData.app US stock options:
-  expiry picker, ATM implied volatility, 25-delta skew, put/call ratios, max pain, expected move,
-  near-the-money chain with greeks, and descriptive tags.
+- **Options desk**: chain analytics for OKX crypto options and MarketData.app/Yahoo US stock
+  options: expiry picker, ATM implied volatility, 25-delta skew, put/call ratios, max pain,
+  expected move, near-the-money chain with greeks, cashflow-style quote-quality flags
+  (freshness, spread, open interest), a compact wheel planner for US options, and descriptive tags.
 - **Markets**: public quotes and candlestick charts (SMA20/SMA50, volume, RSI, ATR), watchlist
   with add/remove.
 - **Automation**: DuckDB-stored rules (`sniper_scan`, `options_scan`, `paper_cycle`,
@@ -24,22 +25,26 @@ What it does:
 - **Portfolio & ticket**: strategy paper account plus a separate simulated order ticket
   (`sim-ticket`, $100k) with market and marketable-limit fills at public top of book plus costs,
   cashflow ledger, positions, and realized PnL.
-- **Risk**: policy limits, latest risk decision and checks, events, and a position-size
-  calculator.
+- **Risk**: policy limits, latest risk decision and checks, events, a position-size
+  calculator, and a watchlist correlation monitor (trailing daily returns for up to 6
+  symbols, annualized volatility, and high-overlap warnings).
 - **Research**: holdout validations, strategy registry, experiments, global news pulse, and the
   latest Markdown report preview.
 - **Feature map**: adaptations inspired by 14 named open-source projects (see Connections).
 
-**Safety:** public market data only. Paper trading is the default. The optional Alpaca live
-gateway is limit-only and stays locked unless server env gates (`ALPACA_API_KEY`,
-`ALPACA_API_SECRET`, `ALPACA_ENV`, `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS`) **and** an
-armed browser session (`ARM LIVE TRADING`, 15-minute TTL) allow it. Live orders are limit-only
-with a server-side USD notional cap (`DESK_LIVE_MAX_NOTIONAL`, default 5000; options use a 100x
-multiplier). Every armed attempt, including validation rejections, is written to
-`execution_audit`. Automation rules cannot send live orders. The live adapter was tested with
-mocked HTTP only; it was never verified against a funded account and no real order was placed
-during development. Only `src/crypto_desk/safety.py`
-imports `ccxt` (public read methods only).
+**Safety:** public market data only. Paper trading is the default. The live gateway defaults
+to Public.com (real money) and keeps Alpaca as an optional alternative. It stays locked unless
+server env gates are set (`PUBLIC_API_SECRET` plus optional `PUBLIC_ACCOUNT_ID` for Public.com;
+`ALPACA_API_KEY`, `ALPACA_API_SECRET`, `ALPACA_ENV` for Alpaca; `DESK_LIVE_BROKER=public|alpaca`
+to choose; `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS`) **and** the operator uses the
+**Unlock live trading** button, ticks the real-money confirmation box, and types the exact arm
+phrase (`ARM LIVE TRADING`, 15-minute TTL). Every real-money order needs a second explicit
+confirmation checkbox. Orders are limit-only with a server-side USD notional cap
+(`DESK_LIVE_MAX_NOTIONAL`, default 5000; options use a 100x multiplier). Every armed attempt,
+including validation rejections, is written to `execution_audit`. Automation rules cannot send
+live orders. Both live adapters were tested with mocked HTTP only; they were never verified
+against a funded account and no real order was placed during development. Only
+`src/crypto_desk/safety.py` imports `ccxt` (public read methods only).
 
 ## Quick start
 
@@ -56,6 +61,11 @@ token; the browser sends it as `X-Desk-Token` and keeps it in sessionStorage onl
 Other useful commands: `uv run desk daily`, `uv run desk status`, `uv run desk paper status`,
 `uv run desk report daily`. The report is written to `reports/daily_<YYYY-MM-DD>.md`; DuckDB data
 lives in `data/desk.duckdb`.
+
+Before deploy, run the offline UI browser check: `node scripts/browser_check.mjs`. It starts a
+temporary local server with fake providers, drives headless Chrome, and checks the Options
+expiry picker, the Automation new-rule form layout (including paper-order fields at 1440 px and
+400 px), and the admin token reject/accept/write flow. It needs Node 22+ and Chrome or Edge.
 
 Without `uv` on Windows: `.venv/Scripts/python.exe -m crypto_desk <command>`; on macOS/Linux:
 `.venv/bin/python -m crypto_desk <command>`.
@@ -118,6 +128,10 @@ and recent feed errors instead of hiding them.
 | `DESK_SCHEDULE_AT` | empty (off) | Optional UTC `HH:MM` daily research pipeline. |
 | `DESK_ADMIN_TOKEN` | empty | Required for terminal writes behind a reverse proxy; browser sends `X-Desk-Token`. Without it, writes work only from direct loopback requests with no forwarding headers. |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | unset | Optional real Telegram alerts; otherwise dry-run outbox rows. |
+| `PUBLIC_API_SECRET` (or `PUBLIC_COM_API_SECRET`) | unset | Public.com personal API secret, read from server env only. Leave unset to keep live routing locked. |
+| `PUBLIC_ACCOUNT_ID` | unset | Optional Public.com account id; first brokerage account is used when unset. |
+| `PUBLIC_API_BASE_URL` | `https://api.public.com` | Optional Public.com API base URL (HTTPS; HTTP only for local tests). |
+| `DESK_LIVE_BROKER` | auto | `public` or `alpaca`. Auto prefers Public.com when its secret is set, then Alpaca keys, else Public.com (locked). |
 | `ALPACA_API_KEY`, `ALPACA_API_SECRET` | unset | Optional Alpaca gateway credentials, read from server env only. |
 | `ALPACA_ENV` | `paper` | `paper` (Alpaca paper endpoint) or `live` (real money). |
 | `DESK_LIVE_TRADING` | unset | Must equal `I_UNDERSTAND_REAL_ORDERS` to unlock live order submission. |
@@ -162,14 +176,17 @@ worldmonitor, yorkeccak/finance, and innotelinc/cashflow.
 
 These are **feature-level adaptations, not copied or vendored code**. Examples: spread/liquidity
 gates and cost-aware fills (hummingbot), dry-run automation and alerts (freqtrade), event-style
-run and execution audit tables (nautilus_trader), multi-asset analytics and independent risk
-(Lean), simulated ticket ledger (Open-Papertrade), watchlist/chart/Sniper alerts (OpenStock),
+run and execution audit tables (nautilus_trader), multi-asset analytics, independent risk,
+and the watchlist correlation monitor (Lean), simulated ticket ledger (Open-Papertrade), watchlist/chart/Sniper alerts (OpenStock),
 rule-driven scan/paper/report automation (QuantDinger), optional holdout-gated ML
 (Stock-Prediction-Models), dark terminal UI and option analytics (FinceptTerminal),
-multi-provider public data and news pulse (OpenBB, worldmonitor), research workspace
-(yorkeccak/finance), and a two-book paper cashflow ledger for innotelinc/cashflow (the GitHub
-repository returned 404 without access). Not included: market making, colocated low-latency
-execution, RL model zoo, multi-leg options routing, and options chain history.
+multi-provider public data, aligned correlation candles, and news pulse (OpenBB, worldmonitor), research workspace
+(yorkeccak/finance), and for innotelinc/cashflow: Public.com live routing with secret-to-token
+exchange, real-money confirmation on unlock and every order, quote-quality gates, a wheel
+planner for US options, and the two-book paper cashflow ledger. All 14 entries have adapted
+features; `partial` means only part of the source scope is adapted. Not included: market
+making, colocated low-latency execution, RL model zoo, multi-leg options routing, and options
+chain history.
 
 ## Deployment
 
@@ -189,9 +206,12 @@ NPM, and DNS steps and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for internal
   investment advice. No profitability is promised or implied.
 - News sentiment is a transparent lexicon baseline; public RSS feeds only expose recent items.
 - Paper fills use public top-of-book quotes plus costs and are simulations, not real fills.
-- The live Alpaca adapter is mock-tested only and is not verified against a funded account.
-- Resting limit orders in the sim ticket do not auto-fill; option trading is analytics only
-  (no option order routing in the sim ticket, crypto or stock).
+- The live Public.com and Alpaca adapters are mock-tested only and are not verified against
+  funded accounts. Public.com live orders are real money; use small limits and check the
+  brokerage account after every order.
+- Resting limit orders in the sim ticket do not auto-fill; the sim ticket has no option order
+  routing (crypto or stock). Live routing supports single-leg OCC option limit orders only;
+  multi-leg spreads and the cashflow wheel planner are not automatic order routes.
 - Automation ticket orders are simulated market buys only. They need an eligible LONG spot
   crypto, stock, or ETF setup that passes the rule grade and caps, plus a fresh quote with a
   valid bid/ask. Each rule's per-order cap is $10 to $10,000 all-in.

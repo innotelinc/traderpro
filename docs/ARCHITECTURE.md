@@ -7,9 +7,10 @@ experiments, out-of-sample validations, simulated paper trades, and a daily Mark
 **Hard safety boundary:** the research and paper paths never read exchange API keys, never call
 account or order endpoints, never place real orders, and never present simulated or in-sample
 results as real performance. Only `src/crypto_desk/safety.py` imports `ccxt`. The optional
-TraderPro Terminal live gateway is a separate, explicitly gated Alpaca REST path (section 11):
-it is locked unless server env gates and an armed browser session allow it, and automation rules
-cannot call it. It was tested with mocked HTTP only, not against a funded account.
+TraderPro Terminal live gateway is a separate, explicitly gated Public.com (default) or Alpaca
+REST path (section 11): it is locked unless server env gates, the real-money confirmation
+checkbox, and an armed browser session allow it, and automation rules cannot call it. Both
+adapters were tested with mocked HTTP only, not against funded accounts.
 
 ## 1. System map
 
@@ -338,6 +339,13 @@ Module layout:
   skips a rule already running. Rules can scan, review options, run paper cycles, refresh
   reports, place simulated ticket orders, and notify; they cannot submit live orders.
   `--no-automation` disables the loop.
+- Correlation monitor (`terminal/correlation.py`): `GET /api/terminal/correlation` reads the
+  first up to 6 watchlist symbols, fetches public daily candles (OKX for crypto, Yahoo/MarketData
+  for stocks/ETFs), and computes trailing log-return correlations and annualized volatility
+  using the last 45 returns (at least 10 required). It returns a JSON matrix, average
+  correlation, pairs at or above 0.80, per-symbol feed errors (blank rows, never fake values),
+  and a descriptive-only note. The Risk view renders the matrix and overlap chips. No orders or
+  live data are changed.
 - Sim order ticket (`terminal/ticket.py`): separate `sim-ticket` account ($100k). Market orders
   fill at ask (buy) or bid (sell) with configured costs (crypto: desk cost config; stocks/ETFs:
   0 bps fee, 2 bps slippage, square-root impact 5 bps coefficient capped at 30 bps). Marketable
@@ -350,31 +358,47 @@ Module layout:
   `max_quote_age_seconds`; preview adds `automation_cap`, `spread_data`, and `quote_freshness`
   checks. `automation_orders_since` owns counting automation-origin orders and debit for daily
   caps. Ledger tables: `ticket_accounts`, `ticket_positions`, `ticket_orders`.
-- Live gateway (`terminal/live.py`): optional Alpaca Trading API v2 with limit-only orders.
-  Required gates: `ALPACA_API_KEY` + `ALPACA_API_SECRET`, `DESK_LIVE_TRADING` equal to
-  `I_UNDERSTAND_REAL_ORDERS`, `ALPACA_ENV` in `paper|live`, and an in-memory armed session
-  (`ARM LIVE TRADING`, 900 s TTL, reset on restart). Stock/ETF, OCC option, and crypto symbols
-  are validated, and a server-side notional cap applies per order (`DESK_LIVE_MAX_NOTIONAL`,
-  default 5000 USD, options use a 100x multiplier). Every armed attempt is written to
-  `execution_audit`, including validation rejections and broker failures. No endpoint returns
-  credentials. The adapter is tested with mocked transport only and is not verified against a
-  funded account. Automation modules never import this module.
+- Live gateway (`terminal/live.py`): gated limit-only gateway for Public.com (default) and
+  optional Alpaca. Public.com exchanges `PUBLIC_API_SECRET` for a short-lived bearer token on the
+  server (cached in memory, retried once on HTTP 401), resolves the brokerage account
+  (`PUBLIC_ACCOUNT_ID` optional), and sends single-leg stock/ETF, OCC option (with
+  `openCloseIndicator`), and crypto limit DAY orders to `/userapigateway/trading/{accountId}/order`.
+  Alpaca stays available with `ALPACA_API_KEY`, `ALPACA_API_SECRET`, and `ALPACA_ENV=paper|live`;
+  pick a broker with `DESK_LIVE_BROKER=public|alpaca`. Both require
+  `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS` and an in-memory armed session (`ARM LIVE
+  TRADING`, 900 s TTL, reset on restart). Real-money sessions also require the explicit
+  real-money confirmation checkbox at unlock (`confirm_real_money=true` on `/live/arm`) and on
+  every order (`confirm_real_money=true`), enforced server-side. Symbols are validated and a
+  server-side notional cap applies per order (`DESK_LIVE_MAX_NOTIONAL`, default 5000 USD, options
+  use a 100x multiplier). The **Unlock live trading** button in the topbar and Connections opens
+  the confirmation dialog; the live ticket uses a second confirmation checkbox for real-money
+  orders. Every armed attempt is written to `execution_audit` with the broker name, including
+  validation rejections and broker failures. No endpoint returns credentials, tokens, or account
+  ids. Both adapters are tested with mocked transport only and are not verified against funded
+  accounts. Automation modules never import this module.
 - Write protection (`web.py`): `/api/terminal/*` writes need `X-Desk-Token` matching
   `DESK_ADMIN_TOKEN`, or (when no token is set) a direct loopback request without forwarding
   headers. `/api/terminal/ticket/preview` is allowed without write access. Reads are rate-limited
   to 300/min per IP and writes to 60/min; JSON bodies are capped at 64 KB. `mode` stays
   `research_and_paper_only` for compatibility while safety text describes the gated live path.
 - Feature map (`terminal/features.py`): 14 entries covering the requested repositories; feature
-  adaptations only, no third-party code copied. `innotelinc/cashflow` returned 404 without
-  access; the adapted feature is the two-book paper cashflow ledger.
-- Verify: `uv run pytest tests/test_terminal.py tests/test_terminal_web.py` (offline: indicators,
-  Sniper scan persistence including the all-markets scope, OKX `stk` chain parsing and expiry
-  selection, stock and Yahoo chain analytics plus Yahoo fallback, automation lifecycle, capped
-  paper ticket execution with per-run, per-rule, and server caps plus origin counts, stale and
-  unquoted stock skip checks, default-rule upgrade seeding, ticket fill/rest/oversell checks,
-  live gates and audit with fake transport, web auth gates, valid-JSON check, options expiry API
-  validation, static assets). A live probe used OKX, Yahoo Finance, and MarketData.app public
-  endpoints.
+  adaptations only, no third-party code copied. `innotelinc/cashflow` is adapted from the real
+  repository: Public.com routing, real-money confirmation, quote-quality flags, wheel planner
+  (cash-secured puts and covered calls from US option chains with OI 50+, delta, and spread
+  gates), and the two-book paper cashflow ledger. All entries have adapted features; `partial`
+  means only part of the source scope is adapted.
+- Verify: `uv run pytest tests/test_terminal.py tests/test_terminal_web.py tests/test_options_quality.py
+  tests/test_public_live.py` (offline: indicators, Sniper scan persistence including the
+  all-markets scope, OKX `stk` chain parsing and expiry selection, stock and Yahoo chain
+  analytics plus Yahoo fallback, quote-quality levels and wheel planner math/gates, automation
+  lifecycle, capped paper ticket execution with per-run, per-rule, and server caps plus origin
+  counts, stale and unquoted stock skip checks, default-rule upgrade seeding, ticket
+  fill/rest/oversell checks, Public.com and Alpaca live gates, token cache, 401 retry, request
+  payloads, real-money confirmation, and audit with fake transport, web auth gates, valid-JSON
+  check, options expiry API validation, static assets). Run the offline UI browser check before
+  deploy: `node scripts/browser_check.mjs` (Options expiry picker, Automation paper-order form
+  layout at 1440 px and 400 px, admin token wrong/accept/write flow, no uncaught JS errors). A
+  live probe used OKX, Yahoo Finance, and MarketData.app public endpoints.
 
 ## 3. Data model (DuckDB)
 
@@ -427,6 +451,7 @@ uv run desk daily                               # full pipeline (add --include-m
 uv run desk serve --port 8000                    # terminal at http://127.0.0.1:8000/ (classic at /classic)
 uv run desk status
 uv run desk report daily
+node scripts/browser_check.mjs                   # offline headless Chrome UI check before deploy
 ```
 
 On PowerShell, set `$env:RUN_NETWORK_TESTS = "1"` before the live test. Without `uv`, use
@@ -443,10 +468,11 @@ Environment variables: `DESK_DATA_DIR` (default `data`), `DESK_REPORT_DIR` (defa
 `DESK_EXCHANGE` (`okx`), `DESK_FUNDING_EXCHANGE` (`okx`), `DESK_SYMBOLS`,
 `DESK_TIMEFRAME`, `DESK_HISTORY_DAYS`, `DESK_FUNDING_DAYS`, `TELEGRAM_BOT_TOKEN`,
 `TELEGRAM_CHAT_ID`, `DESK_ADMIN_TOKEN`, `DESK_BIND_HOST`, `PORT`, `DESK_SCHEDULE_AT`,
-`ALPACA_API_KEY`, `ALPACA_API_SECRET`, `ALPACA_ENV`, `DESK_LIVE_TRADING`,
-`DESK_LIVE_MAX_NOTIONAL`. The original research
-and paper paths read no exchange keys. Alpaca credentials are read only by the gated live
-gateway and are never returned by the API or written to DuckDB.
+`PUBLIC_API_SECRET` (or `PUBLIC_COM_API_SECRET`), `PUBLIC_ACCOUNT_ID`, `PUBLIC_API_BASE_URL`,
+`ALPACA_API_KEY`, `ALPACA_API_SECRET`, `ALPACA_ENV`, `DESK_LIVE_BROKER`, `DESK_LIVE_TRADING`,
+`DESK_LIVE_MAX_NOTIONAL`. The original research and paper paths read no exchange keys. Broker
+credentials are read only by the gated live gateways and are never returned by the API, written
+in audit rows, or written to DuckDB; Public.com bearer tokens stay in gateway memory only.
 
 Known limits:
 
@@ -468,6 +494,7 @@ Known limits:
 - Backtest and validation results describe historical data with simulated costs. They are not
   predictions or financial advice. No claim of profitability is made.
 - Paper paths have no exchange order methods and the paper broker writes only to DuckDB. The
-  optional live Alpaca gateway is the only real-order path; it is locked by default, limit-only,
-  cannot be triggered by automation, and was tested with mocked HTTP only. Telegram live delivery
-  needs your own credentials.
+  optionally configured live gateway (Public.com by default, Alpaca optional) is the only
+  real-order path; it is locked by default, limit-only, needs real-money confirmation at unlock
+  and order time, cannot be triggered by automation, and was tested with mocked HTTP only.
+  Telegram live delivery needs your own credentials.

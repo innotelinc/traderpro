@@ -11,11 +11,13 @@ Target:
 
 This service uses public market data. Paper trading is the default. The TraderPro Terminal is
 served at `/` and the classic research dashboard at `/classic`. Write actions in the terminal
-need `DESK_ADMIN_TOKEN` because NPM forwards client headers. The optional Alpaca live gateway
-stays locked unless `ALPACA_API_KEY`, `ALPACA_API_SECRET`, `ALPACA_ENV`, and
-`DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS` are set and the browser session is armed. It was
-mock-tested only and is not verified against a funded account. Optional Telegram variables are
-`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+need `DESK_ADMIN_TOKEN` because NPM forwards client headers. The live gateway defaults to
+Public.com (real money) and keeps Alpaca as an optional alternative. It stays locked unless
+`PUBLIC_API_SECRET` (optional `PUBLIC_ACCOUNT_ID`) or Alpaca keys are set, plus
+`DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS`; the operator then uses **Unlock live trading**,
+ticks the real-money confirmation box, and types the arm phrase. Every real-money order needs a
+second confirmation. Both adapters were mock-tested only and are not verified against funded
+accounts. Optional Telegram variables are `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 
 ## 1. Build and run locally
 
@@ -55,8 +57,12 @@ Environment variables:
 | `DESK_BIND_HOST` | `0.0.0.0` (container) | Terminal bind host. |
 | `PORT` | `8000` | Terminal port (Coolify can override). |
 | `DESK_ADMIN_TOKEN` | unset | Required for terminal writes through NPM (browser sends `X-Desk-Token`). Without it, writes work only from direct loopback requests. |
-| `ALPACA_API_KEY`, `ALPACA_API_SECRET` | unset | Optional Alpaca gateway keys, server env only. Leave unset to keep live routing locked. |
-| `ALPACA_ENV` | `paper` | `paper` or `live` when the Alpaca gateway is configured. |
+| `PUBLIC_API_SECRET` (or `PUBLIC_COM_API_SECRET`) | unset | Public.com personal API secret, server env only. Leave unset to keep Public.com live routing locked. |
+| `PUBLIC_ACCOUNT_ID` | unset | Optional Public.com account id; the first brokerage account is used when unset. |
+| `PUBLIC_API_BASE_URL` | `https://api.public.com` | Optional Public.com API base URL (HTTPS; HTTP only for local tests). |
+| `DESK_LIVE_BROKER` | auto | `public` or `alpaca`. Auto prefers Public.com when its secret is set, then Alpaca when its keys are set, else Public.com (locked). |
+| `ALPACA_API_KEY`, `ALPACA_API_SECRET` | unset | Optional Alpaca gateway keys, server env only. Leave unset to keep Alpaca routing locked. |
+| `ALPACA_ENV` | `paper` | `paper` or `live` when the Alpaca gateway is selected. |
 | `DESK_LIVE_TRADING` | unset | Must be `I_UNDERSTAND_REAL_ORDERS` to unlock live order submission. |
 | `DESK_LIVE_MAX_NOTIONAL` | `5000` | Server-side USD notional cap for one live order (options use 100x; clamped to 10 through 10,000,000). |
 | `DESK_EXCHANGE` | `okx` | Public market venue. |
@@ -90,8 +96,11 @@ Use a GitHub PAT or SSH key with `repo` access for pushes. Do not commit tokens.
    - `/app/reports`
 6. Environment variables: keep defaults or set `DESK_SYMBOLS`, `TELEGRAM_*`; optional
    `DESK_SCHEDULE_AT=06:00`. Set `DESK_ADMIN_TOKEN` to a long random secret so terminal writes
-   work through NPM, then enter the same token in Connections in the browser. Leave `ALPACA_*`
-   and `DESK_LIVE_TRADING` unset unless you explicitly configure live routing.
+   work through NPM, then enter the same token in Connections in the browser. Leave
+   `PUBLIC_API_SECRET`, `ALPACA_*`, and `DESK_LIVE_TRADING` unset unless you explicitly configure
+   live routing. For Public.com live trading set `PUBLIC_API_SECRET` (server env only), optional
+   `PUBLIC_ACCOUNT_ID`, and `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS`, then deploy and use
+   the **Unlock live trading** button with the real-money confirmation checkbox and arm phrase.
 7. Ports mapping: set `8797:8000` in Coolify. Do not also enable Coolify's own Traefik
    domain for this app; the host port is proxied by NPM.
 8. Deploy and watch logs for `Continuous paper loop started` and `TraderPro Terminal:
@@ -135,6 +144,10 @@ for `trader.innotel.tech`.
 
 ## 6. Verify the deployment
 
+Run the offline UI browser check before deploy: `node scripts/browser_check.mjs` (needs Node 22+
+and Chrome or Edge; it starts a temporary local server with fake providers and checks the
+Options expiry picker, Automation paper-order form layout, and admin token flow).
+
 ```bash
 curl -sS https://trader.innotel.tech/healthz
 curl -sS https://trader.innotel.tech/api/status
@@ -166,9 +179,12 @@ The paper loop regenerates the daily report each cycle, so `/report` has the cur
   grade, per-order USD, per-run, and per-rule per-day caps, the shared server ceiling (20 orders
   and $5,000 all-in per UTC day), the valid-spread and fresh-quote policy, and the ticket's own
   checks. Automation rules never send live orders.
-- The optional Alpaca live gateway is off unless `ALPACA_API_KEY`, `ALPACA_API_SECRET`,
-  `ALPACA_ENV`, and `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS` are set and the operator arms
-  the session with the exact phrase. It is limit-only, capped by `DESK_LIVE_MAX_NOTIONAL`, and
-  every armed attempt (including rejections) is audited. It is mock-tested only and not verified
-  against a funded account. Leave those variables unset for paper-only operation.
+- The live gateway (Public.com by default, Alpaca optional) is off unless the broker keys and
+  `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS` are set, the operator ticks the real-money
+  confirmation box and arms the session with the exact phrase, and every real-money order gets a
+  second confirmation. It is limit-only, capped by `DESK_LIVE_MAX_NOTIONAL`, and every armed
+  attempt (including rejections) is audited. Public.com orders use real money. Both adapters are
+  mock-tested only and not verified against funded accounts. Leave those variables unset for
+  paper-only operation. Keys stay in server env; the browser never receives keys, tokens, or
+  account ids.
 - Optional Telegram sends notifications only when both Telegram variables are set.

@@ -11,8 +11,19 @@ import math
 import time
 from collections import Counter
 from typing import Any
+from zoneinfo import ZoneInfo
 
 DAY_MS = 86_400_000
+TOP_PICK_MIN_OPEN_INTEREST = 50
+LOW_OPEN_INTEREST = 20
+REGULAR_STALE_SECONDS = 45 * 60
+CLOSED_STALE_SECONDS = 20 * 3600
+WIDE_SPREAD_PCT = 0.30
+WIDE_SPREAD_ABS = 0.15
+TIGHT_SPREAD_PCT = 0.12
+TIGHT_SPREAD_ABS = 0.10
+LOW_VOLUME = 5
+QUALITY_RANK = {"poor": 0, "fair": 1, "good": 2}
 
 
 def _num(value: Any) -> float | None:
@@ -66,9 +77,282 @@ def _empty(symbol: str, asset_class: str, source: str, error: str) -> dict[str, 
         "idea_detail": error,
         "tags": [],
         "contracts": [],
+        "quote_quality": None,
+        "income": None,
         "notes": "",
         "data_ts": None,
         "premium_unit": "USD per share; one contract covers 100 shares" if asset_class == "stock_option" else "coin premium per contract",
+    }
+
+
+def _age_label(minutes: int) -> str:
+    if minutes < 90:
+        return f"{minutes}m old"
+    if minutes < 48 * 60:
+        return f"{round(minutes / 60)}h old"
+    return f"{round(minutes / (24 * 60))}d old"
+
+
+def _assess_contract_quality(
+    contract: dict[str, Any],
+    *,
+    now_ms: int,
+    data_ts: int | None,
+    stale_seconds: float,
+) -> dict[str, Any]:
+    """Score one option quote with the cashflow freshness/spread/OI rules."""
+    bid = _num(contract.get("bid"))
+    ask = _num(contract.get("ask"))
+    mid = _num(contract.get("mid"))
+    if mid is None and bid is not None and ask is not None and bid > 0 and ask >= bid:
+        mid = (bid + ask) / 2.0
+    valid = bool(
+        bid is not None and ask is not None and bid > 0 and ask > 0 and ask >= bid and mid is not None and mid > 0
+    )
+    spread_abs = max(0.0, (ask - bid) if (ask is not None and bid is not None) else 0.0)
+    spread_pct = (spread_abs / mid) if (valid and mid) else 1.0
+    tight = bool(valid and (spread_pct <= TIGHT_SPREAD_PCT or spread_abs <= TIGHT_SPREAD_ABS))
+    wide = bool(valid and not tight and spread_pct > WIDE_SPREAD_PCT and spread_abs > WIDE_SPREAD_ABS)
+
+    unknown_age = data_ts is None
+    stale = False
+    age_minutes: int | None = None
+    if data_ts is not None:
+        age_ms = int(now_ms) - int(data_ts)
+        age_minutes = max(0, int(round(age_ms / 60_000.0)))
+        stale = age_ms > float(stale_seconds) * 1000.0
+
+    oi = _num(contract.get("open_interest"))
+    has_oi = oi is not None and oi >= 0
+    low_oi = bool(has_oi and oi < LOW_OPEN_INTEREST)
+    thin = bool(not has_oi or oi < TOP_PICK_MIN_OPEN_INTEREST)
+    volume = _num(contract.get("volume"))
+    low_volume = bool(volume is not None and volume < LOW_VOLUME)
+
+    flags: list[str] = []
+    if not valid:
+        flags.append("No usable bid/ask quote")
+    if stale:
+        label = f" ({_age_label(age_minutes or 0)})" if age_minutes is not None else ""
+        flags.append(f"Last update is stale{label}")
+    if unknown_age:
+        flags.append("Quote age is unknown")
+    if not has_oi:
+        flags.append("Open interest is unavailable")
+    elif low_oi:
+        flags.append(f"Open interest {oi:g} is thin (under {LOW_OPEN_INTEREST})")
+    elif thin:
+        flags.append(f"Open interest {oi:g} is thin for a top setup (under {TOP_PICK_MIN_OPEN_INTEREST})")
+    if wide:
+        flags.append(f"Bid/ask spread is wide ({spread_pct * 100:.0f}%)")
+    elif valid and not tight and spread_pct > TIGHT_SPREAD_PCT:
+        flags.append(f"Bid/ask spread is moderate ({spread_pct * 100:.0f}%)")
+    if low_volume:
+        flags.append(f"Low volume (under {LOW_VOLUME})")
+
+    if not valid:
+        score = 0
+    else:
+        score = 100
+        if stale:
+            score -= 60
+        if unknown_age:
+            score -= 15
+        if not has_oi:
+            score -= 15
+        elif low_oi:
+            score -= 55
+        elif thin:
+            score -= 15
+        if wide:
+            score -= 35
+        elif not tight:
+            score -= 8
+        if low_volume:
+            score -= 3
+        score = max(0, min(100, score))
+
+    if not valid or stale or low_oi or wide or score < 40:
+        level = "poor"
+    elif unknown_age or not has_oi or thin or not tight or low_volume or score < 75:
+        level = "fair"
+    else:
+        level = "good"
+    label = "Good quote" if level == "good" else ("Fair quote" if level == "fair" else "Poor quote")
+    top_pick_eligible = bool(
+        valid and not stale and not unknown_age and not wide and has_oi and oi is not None and oi >= TOP_PICK_MIN_OPEN_INTEREST
+    )
+    return {
+        "level": level,
+        "label": label,
+        "score": int(score),
+        "spread_pct": round(float(spread_pct), 4),
+        "top_pick_eligible": top_pick_eligible,
+        "flags": flags,
+    }
+
+
+def _summarize_quality(contracts: list[dict[str, Any]]) -> dict[str, Any]:
+    counts = {"good": 0, "fair": 0, "poor": 0}
+    qualities: list[dict[str, Any]] = []
+    for contract in contracts:
+        quality = contract.get("quality") if isinstance(contract, dict) else None
+        if isinstance(quality, dict):
+            qualities.append(quality)
+            level = str(quality.get("level") or "poor")
+            if level in counts:
+                counts[level] += 1
+    if not qualities:
+        return {
+            "level": "poor", "score": 0, "label": "Poor quotes", "top_pick_eligible": False,
+            "counts": counts, "flags": [],
+        }
+    worst = min((str(q.get("level") or "poor") for q in qualities), key=lambda x: QUALITY_RANK.get(x, 0))
+    score = int(round(sum(int(q.get("score") or 0) for q in qualities) / len(qualities)))
+    flags: list[str] = []
+    for q in qualities:
+        for flag in q.get("flags") or []:
+            if flag not in flags:
+                flags.append(str(flag))
+    label = "Good quotes" if worst == "good" else ("Fair quotes" if worst == "fair" else "Poor quotes")
+    return {
+        "level": worst,
+        "score": score,
+        "label": label,
+        "top_pick_eligible": all(bool(q.get("top_pick_eligible")) for q in qualities),
+        "counts": counts,
+        "flags": flags,
+    }
+
+
+def _us_market_open(now_ms: int) -> bool:
+    """True in regular US equity hours (Mon-Fri 09:30-16:00 New York; holidays not modeled)."""
+    try:
+        local = _dt.datetime.fromtimestamp(int(now_ms) / 1000.0, _dt.timezone.utc).astimezone(ZoneInfo("America/New_York"))
+    except Exception:  # noqa: BLE001 - fail closed to the stricter 45-minute freshness gate
+        return True
+    if local.weekday() >= 5:
+        return False
+    minutes = local.hour * 60 + local.minute
+    return 9 * 60 + 30 <= minutes < 16 * 60
+
+
+def _option_stale_seconds(asset_class: str, now_ms: int) -> float:
+    if asset_class == "stock_option":
+        return REGULAR_STALE_SECONDS if _us_market_open(now_ms) else CLOSED_STALE_SECONDS
+    return REGULAR_STALE_SECONDS
+
+
+def _contract_dte(contract: dict[str, Any], now_ms: int) -> int | None:
+    dte = _num(contract.get("dte"))
+    if dte is not None:
+        return int(dte)
+    exp = _num(contract.get("expiration"))
+    if exp is None:
+        return None
+    exp_ms = int(exp) if exp >= 1e11 else int(exp * 1000)
+    return max(0, int(math.ceil((exp_ms - int(now_ms)) / DAY_MS)))
+
+
+def _build_income(
+    asset_class: str,
+    contracts: list[dict[str, Any]],
+    spot: float,
+    *,
+    data_ts: int | None,
+    now_ms: int,
+    stale_seconds: float | None = None,
+    qualities: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compact stock/ETF wheel planner using only quotes that pass the quality gate."""
+    if asset_class != "stock_option":
+        return {
+            "available": False,
+            "strategy": "wheel",
+            "puts": [],
+            "calls": [],
+            "note": "The cashflow wheel planner covers US stock and ETF options only.",
+            "reason": "Wheel planner covers US stock/ETF options only.",
+        }
+    if stale_seconds is None:
+        stale_seconds = _option_stale_seconds("stock_option", now_ms)
+    puts: list[dict[str, Any]] = []
+    calls: list[dict[str, Any]] = []
+    for contract in contracts:
+        if not isinstance(contract, dict):
+            continue
+        side = str(contract.get("side") or "").lower()
+        if side not in {"put", "call"}:
+            continue
+        strike = _num(contract.get("strike"))
+        bid = _num(contract.get("bid"))
+        if strike is None or strike <= 0 or bid is None or bid <= 0:
+            continue
+        dte = _contract_dte(contract, now_ms)
+        if dte is None or dte <= 0:
+            continue
+        quality = (qualities or {}).get(id(contract))
+        if not isinstance(quality, dict):
+            quality = _assess_contract_quality(
+                contract, now_ms=now_ms, data_ts=data_ts, stale_seconds=stale_seconds
+            )
+        if not quality["top_pick_eligible"]:
+            continue
+        delta = _num(contract.get("delta"))
+        if delta is not None and not (0.10 <= abs(delta) <= 0.40):
+            continue
+        if side == "put":
+            if not (spot * 0.80 <= strike < spot):
+                continue
+            annualized_yield = (bid / strike) * (365.0 / dte)
+            collateral = strike * 100.0
+            break_even = strike - bid
+            bucket = puts
+        else:
+            if not (spot < strike <= spot * 1.15):
+                continue
+            annualized_yield = (bid / spot) * (365.0 / dte)
+            collateral = spot * 100.0
+            break_even = spot - bid
+            bucket = calls
+        ask = _num(contract.get("ask"))
+        mid = _num(contract.get("mid"))
+        if mid is None and ask is not None and bid > 0 and ask >= bid:
+            mid = (bid + ask) / 2.0
+        bucket.append({
+            "contract": str(contract.get("contract") or ""),
+            "side": side,
+            "strike": round(float(strike), 4),
+            "bid": round(float(bid), 4),
+            "mid": round(float(mid), 6) if mid is not None else None,
+            "delta": round(float(delta), 5) if delta is not None else None,
+            "dte": int(dte),
+            "premium_per_contract": round(bid * 100.0, 2),
+            "annualized_yield": round(float(annualized_yield), 4),
+            "collateral_usd": round(float(collateral), 2),
+            "break_even": round(float(break_even), 4),
+            "prob_otm_proxy": round(1.0 - abs(float(delta)), 4) if delta is not None else None,
+            "quality_score": int(quality["score"]),
+            "quality_level": quality["level"],
+            "open_interest": _num(contract.get("open_interest")),
+        })
+    puts.sort(key=lambda r: (-r["annualized_yield"], r["strike"], r["contract"]))
+    calls.sort(key=lambda r: (-r["annualized_yield"], r["strike"], r["contract"]))
+    puts = puts[:3]
+    calls = calls[:3]
+    available = bool(puts or calls)
+    return {
+        "available": available,
+        "strategy": "wheel",
+        "puts": puts,
+        "calls": calls,
+        "note": (
+            "Sell a cash-secured put to collect premium. If assigned, sell a covered call above your cost basis. "
+            "Premiums are gross of fees. Assignment and early-assignment risk exist. Descriptive only, not advice."
+        ),
+        "reason": None if available else (
+            "No contract passed the fresh quote, tight spread, open interest 50+, and delta gates."
+        ),
     }
 
 
@@ -84,8 +368,10 @@ def _summarize(
     data_ts: int | None,
     notes: str,
     premium_unit: str,
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
-    now_ms = int(time.time() * 1000)
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    stale_seconds = _option_stale_seconds(asset_class, now_ms)
     if not contracts:
         return _empty(symbol, asset_class, source, "no option contracts returned")
     if spot is None or not math.isfinite(spot) or spot <= 0:
@@ -185,12 +471,18 @@ def _summarize(
         ordered = sorted(side_contracts, key=lambda c: (abs(float(c["strike"]) - spot), float(c["strike"])))
         return sorted(ordered[:limit], key=lambda c: float(c["strike"]))
 
+    qualities: dict[int, dict[str, Any]] = {
+        id(c): _assess_contract_quality(c, now_ms=now_ms, data_ts=data_ts, stale_seconds=stale_seconds)
+        for c in contracts
+        if isinstance(c, dict)
+    }
     table = _select(calls) + _select(puts)
     cleaned: list[dict[str, Any]] = []
     for c in table:
         bid, ask = c.get("bid"), c.get("ask")
         mid = ((bid + ask) / 2.0) if bid is not None and ask is not None and bid > 0 and ask >= bid else c.get("mid")
         iv_clean = _clean_iv(c.get("iv"))
+        quality = qualities[id(c)]
         cleaned.append(
             {
                 "contract": str(c.get("contract") or ""),
@@ -208,6 +500,7 @@ def _summarize(
                 "vega": round(float(c["vega"]), 6) if c.get("vega") is not None else None,
                 "volume": float(c.get("volume") or 0.0),
                 "open_interest": float(c["open_interest"]) if c.get("open_interest") is not None else None,
+                "quality": quality,
             }
         )
 
@@ -261,6 +554,11 @@ def _summarize(
         tags.append(f"PCR {pcr_used:.2f}")
     else:
         flow_detail = "Put/call ratio is unavailable because the call side has no volume or open interest."
+    quote_quality = _summarize_quality(cleaned)
+    income = _build_income(
+        asset_class, contracts, spot, data_ts=data_ts, now_ms=now_ms,
+        stale_seconds=stale_seconds, qualities=qualities,
+    )
 
     return {
         "underlying": symbol,
@@ -291,6 +589,8 @@ def _summarize(
         "idea_detail": " ".join([iv_detail, skew_detail, flow_detail]),
         "tags": tags,
         "contracts": cleaned,
+        "quote_quality": quote_quality,
+        "income": income,
         "notes": notes,
         "premium_unit": premium_unit,
         "data_ts": data_ts,
@@ -328,6 +628,7 @@ def summarize_stock_chain(
     *,
     expirations: list[str] | None = None,
     source: str = "marketdata.app",
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
     """Analyze a MarketData.app column-oriented option-chain payload."""
     sym = str(symbol or "").upper()
@@ -342,7 +643,7 @@ def summarize_stock_chain(
         arr = payload.get(key)
         return arr[index] if isinstance(arr, list) and index < len(arr) else None
 
-    now_s = time.time()
+    now_s = (now_ms if now_ms is not None else time.time() * 1000) / 1000.0
     contracts: list[dict[str, Any]] = []
     for i in range(len(strikes)):
         strike = _num(col("strike", i))
@@ -409,6 +710,7 @@ def summarize_stock_chain(
         sym, "stock_option", contracts, spot,
         source=source, delayed=True, expirations=exp_ts, data_ts=data_ts,
         notes=notes, premium_unit="USD per share; one contract covers 100 shares",
+        now_ms=now_ms,
     )
 
 
@@ -418,6 +720,7 @@ def summarize_yahoo_stock_chain(
     *,
     expiration: str | None = None,
     source: str = "yahoo_finance",
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
     """Analyze a Yahoo Finance v7 options payload.
 
@@ -488,7 +791,7 @@ def summarize_yahoo_stock_chain(
     if updated is not None:
         columns["updated"] = [updated] * n
     exps = [_dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).strftime("%Y-%m-%d") for ts in exp_ts_all]
-    summary = summarize_stock_chain(sym, columns, expirations=exps, source=source)
+    summary = summarize_stock_chain(sym, columns, expirations=exps, source=source, now_ms=now_ms)
     if not summary.get("error"):
         summary["delayed"] = True
         summary["notes"] = (
@@ -600,6 +903,7 @@ def summarize_crypto_chain(
         sym, "crypto_option", contracts, spot,
         source=source, delayed=False, expirations=exp_ts, data_ts=now,
         notes=notes, premium_unit="coin premium per contract",
+        now_ms=now,
     )
 
 

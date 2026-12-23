@@ -23,6 +23,7 @@
       <span class="status-dot" title="Market data comes from public feeds"><i></i><span>Public data</span></span>
     </div>
     <div class="topbar-right">
+      <button id="live-unlock-btn" class="btn btn-ghost" type="button">Unlock live trading</button>
       <button id="token-btn" class="btn btn-ghost" type="button">Admin token</button>
       <span id="clock" class="clock">--:--:-- UTC</span>
       <button id="refresh-btn" class="btn btn-primary" type="button">Refresh</button>
@@ -420,6 +421,12 @@
         </div>
       </div>
       <div class="card">
+        <div class="card-head"><div><h2>Watchlist correlation monitor</h2><p class="card-sub">Trailing daily return correlation for up to 6 watchlist symbols. High overlap means less diversification.</p></div><span id="risk-corr-badge" class="badge badge-locked">LOADING</span></div>
+        <div id="risk-corr" class="table-wrap"><div class="empty">Loading correlation monitor…</div></div>
+        <div id="risk-corr-pairs" class="chips"></div>
+        <div id="risk-corr-notes" class="fine-print"></div>
+      </div>
+      <div class="card">
         <div class="card-head"><div><h2>Position size calculator</h2><p class="card-sub">Fixed fractional risk with a 25% maximum notional cap.</p></div></div>
         <div class="calc-layout">
           <div class="form-grid two">
@@ -480,7 +487,7 @@
         <div>
           <div class="eyebrow">Connections</div>
           <h1>Data, brokers &amp; gates</h1>
-          <p class="muted">Public data providers are read-only. Paper execution is active. Live Alpaca routing needs server env gates and an armed session.</p>
+          <p class="muted">Public data providers are read-only. Paper execution is active. Live Public.com routing needs server env gates, a real-money confirmation, and an armed session.</p>
         </div>
       </div>
       <div class="grid-2">
@@ -501,13 +508,12 @@
         </div>
         <div class="gate-actions">
           <div class="arm-box" id="conn-arm-box">
-            <form id="conn-arm-form" class="inline-form">
-              <label for="conn-arm-phrase">Arm phrase</label>
-              <input id="conn-arm-phrase" type="text" autocomplete="off" placeholder="Type the arm phrase exactly">
-              <button id="conn-arm-btn" class="btn btn-danger" type="submit">Arm live session</button>
-            </form>
-            <button id="conn-disarm-btn" class="btn btn-ghost" type="button" hidden>Disarm session</button>
-            <button id="conn-live-test" class="btn btn-ghost" type="button">Test Alpaca connection</button>
+            <div class="fine-print" style="margin-top:0">Live routing stays locked until the server keys and env gate are set. Use the unlock button to open the confirmation dialog and arm a short session.</div>
+            <div class="btn-row">
+              <button id="conn-unlock-btn" class="btn btn-danger" type="button">Unlock live trading</button>
+              <button id="conn-disarm-btn" class="btn btn-ghost" type="button" hidden>Disarm session</button>
+              <button id="conn-live-test" class="btn btn-ghost" type="button">Test Public.com connection</button>
+            </div>
             <div id="conn-live-result" class="meta-line"></div>
           </div>
         </div>
@@ -519,11 +525,12 @@
             </div>
             <div class="field"><label for="live-symbol">Broker symbol</label><input id="live-symbol" type="text" placeholder="AAPL · AAPL270115C00005000 · BTC/USD" autocomplete="off"></div>
             <div class="field"><label for="live-side">Side</label><select id="live-side"><option value="buy">Buy</option><option value="sell">Sell</option></select></div>
+            <div id="live-open-close-field" class="field" hidden><label for="live-open-close">Position effect (options)</label><select id="live-open-close"><option value="open">Open</option><option value="close">Close</option></select></div>
             <div class="field"><label for="live-qty">Quantity</label><input id="live-qty" type="number" step="any" min="0" placeholder="1"></div>
             <div class="field"><label for="live-limit">Limit price (USD)</label><input id="live-limit" type="number" step="any" min="0" placeholder="Required"></div>
             <div class="field field-submit"><button id="live-submit-btn" class="btn btn-danger" type="submit" disabled>Submit live limit order</button></div>
           </form>
-          <div class="fine-print">Real-money orders go to Alpaca when ALPACA_ENV=live. With ALPACA_ENV=paper they go to Alpaca's paper endpoint. Keys stay in server env; the browser never sees them. This adapter was verified with mocked HTTP only, not against a funded account.</div>
+          <div id="live-order-note" class="fine-print">Orders go to Public.com when configured. Keys stay in server env; the browser never sees them. Adapters were verified with mocked HTTP only, not against a funded account.</div>
         </div>
       </div>
       <div class="grid-2">
@@ -556,6 +563,45 @@
       <div class="btn-row">
         <button id="token-save" class="btn btn-primary" type="button">Save token</button>
         <button id="token-clear" class="btn btn-ghost" type="button">Clear token</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="live-modal" class="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="live-modal-title">
+    <div class="card-head"><div><h2 id="live-modal-title">Unlock live trading</h2><p id="live-modal-broker" class="card-sub">Live brokerage gateway</p></div><button id="live-modal-close" class="link-btn" type="button">Close</button></div>
+    <div class="stack">
+      <div id="live-modal-status" class="stack"></div>
+      <div id="live-modal-armed" class="arm-box" hidden>
+        <div id="live-modal-armed-text" class="fine-print" style="margin-top:0"></div>
+        <div class="btn-row"><button id="live-modal-disarm-btn" class="btn btn-ghost" type="button">Disarm session</button></div>
+      </div>
+      <form id="live-modal-form" class="stack">
+        <div id="live-modal-reasons" class="fine-print warn"></div>
+        <div id="live-modal-policy" class="fine-print"></div>
+        <div class="field"><label for="live-modal-phrase">Arm phrase</label><input id="live-modal-phrase" type="text" autocomplete="off" placeholder="Type ARM LIVE TRADING exactly"></div>
+        <label class="live-confirm-check"><input id="live-modal-confirm" type="checkbox"><span id="live-modal-confirm-text">I understand this unlocks live order routing.</span></label>
+        <div id="live-modal-result" class="meta-line"></div>
+        <div class="btn-row">
+          <button id="live-modal-unlock-btn" class="btn btn-danger" type="submit" disabled>Unlock live trading</button>
+          <button id="live-modal-cancel-btn" class="btn btn-ghost" type="button">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div id="live-confirm-modal" class="modal" hidden>
+  <div class="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="live-confirm-title">
+    <div class="card-head"><div><p class="eyebrow">Live brokerage · real money</p><h2 id="live-confirm-title">Confirm real-money order</h2></div><button id="live-confirm-close" class="link-btn" type="button">Close</button></div>
+    <div class="stack">
+      <p id="live-confirm-detail" class="idea-detail" style="margin-top:0"></p>
+      <div class="fine-print warn">This sends a live order to your brokerage account. It is not a paper trade. Check your brokerage account after the order.</div>
+      <label class="live-confirm-check"><input id="live-confirm-check" type="checkbox"><span id="live-confirm-text">I understand this is a real-money order and I authorize this terminal to send it.</span></label>
+      <div class="btn-row">
+        <button id="live-confirm-submit" class="btn btn-danger" type="button" disabled>Submit real-money order</button>
+        <button id="live-confirm-cancel" class="btn btn-ghost" type="button">Cancel</button>
       </div>
     </div>
   </div>

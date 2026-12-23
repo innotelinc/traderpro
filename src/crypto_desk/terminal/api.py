@@ -21,6 +21,7 @@ from ..risk.policy import RiskPolicy
 from ..utils import iso_utc, utc_now_ms
 from . import automation, sniper, ticket
 from . import live as live_mod
+from .correlation import build_correlation_snapshot
 from .features import FEATURE_MIGRATIONS, MIGRATION_NOTE
 from .providers import PublicDataError, PublicProviders
 from .universe import DEFAULT_WATCHLIST, UNDERLYING_BY_SYMBOL, get_instrument, normalize_crypto_symbol
@@ -67,7 +68,7 @@ class TerminalAPI:
         providers: Any = None,
         admin_token: str | None = None,
         arm_state: live_mod.LiveArmState | None = None,
-        gateway: live_mod.AlpacaGateway | None = None,
+        gateway: Any = None,
         notifier_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.settings = settings
@@ -75,7 +76,7 @@ class TerminalAPI:
         self.providers = providers if providers is not None else PublicProviders()
         self.admin_token = (admin_token if admin_token is not None else getattr(settings, "admin_token", "") or "").strip()
         self.arm_state = arm_state or live_mod.LiveArmState()
-        self.gateway = gateway or live_mod.AlpacaGateway()
+        self.gateway = gateway if gateway is not None else live_mod.gateway_from_env()
         self._notifier_factory = notifier_factory or (lambda: TelegramNotifier(db))
         self._seed()
 
@@ -298,8 +299,17 @@ class TerminalAPI:
             "live": readiness,
             "connections": {
                 "paper_active": True,
-                "alpaca_configured": bool(readiness.get("configured")),
-                "alpaca_armed": bool(readiness.get("armed")),
+                "live_broker": readiness.get("broker"),
+                "live_configured": bool(readiness.get("configured")),
+                "live_armed": bool(readiness.get("armed")),
+                "public_configured": bool(
+                    str(os.environ.get("PUBLIC_API_SECRET") or os.environ.get("PUBLIC_COM_API_SECRET") or "").strip()
+                ),
+                "alpaca_configured": bool(
+                    str(os.environ.get("ALPACA_API_KEY") or "").strip()
+                    and str(os.environ.get("ALPACA_API_SECRET") or "").strip()
+                ),
+                "alpaca_armed": bool(readiness.get("armed")) and readiness.get("broker") == "alpaca",
                 "telegram_configured": bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID")),
                 "providers": self.providers.status(),
             },
@@ -399,6 +409,11 @@ class TerminalAPI:
         before = int(self.db.scalar("SELECT COUNT(*) FROM watchlist WHERE symbol = ? AND asset_class = ?", [sym, cls]) or 0)
         self.db.execute("DELETE FROM watchlist WHERE symbol = ? AND asset_class = ?", [sym, cls])
         return {"removed": before > 0, "watchlist": self.watchlist()}
+
+    def correlation(self) -> dict[str, Any]:
+        snapshot = build_correlation_snapshot(self.providers, self.watchlist())
+        snapshot["as_of"] = _iso(utc_now_ms())
+        return snapshot
 
     def portfolio(self) -> dict[str, Any]:
         account_id = self.settings.paper_account_id
@@ -653,8 +668,11 @@ class TerminalAPI:
         }
 
     def arm_live(self, body: dict[str, Any]) -> dict[str, Any]:
+        confirm = body.get("confirm_real_money") is True or body.get("confirmRealMoney") is True
         try:
-            self.arm_state.arm(str(body.get("phrase") or ""), self.gateway.readiness())
+            self.arm_state.arm(
+                str(body.get("phrase") or ""), self.gateway.readiness(), confirm_real_money=confirm
+            )
         except live_mod.LiveTradingLocked as exc:
             raise ApiError(403, str(exc)) from exc
         except ValueError as exc:

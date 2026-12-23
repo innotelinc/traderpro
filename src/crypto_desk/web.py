@@ -581,6 +581,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._json(200, app.api.latest_sniper(), head_only=head_only)
             elif path == "/api/terminal/portfolio":
                 self._json(200, app.api.portfolio(), head_only=head_only)
+            elif path == "/api/terminal/correlation":
+                self._json(200, app.api.correlation(), head_only=head_only)
             elif path == "/api/terminal/automation":
                 self._json(
                     200,

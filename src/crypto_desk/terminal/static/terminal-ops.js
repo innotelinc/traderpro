@@ -7,6 +7,37 @@
     fmtNum, fmtInt, fmtMoney, fmtPct, fmtTs, kpiCard, stackRow, emptyRow,
   } = TP;
 
+  // Live session countdown: keep a server-clock offset so expiry is accurate even with clock skew.
+  let liveClockOffset = 0;
+  let liveExpiryNotified = false;
+
+  function syncLiveClock(live) {
+    liveExpiryNotified = false;
+    if (live && live.armed) {
+      const remaining = Math.max(0, Number(live.remaining_seconds) || 0);
+      const armedUntil = Number(live.armed_until);
+      liveClockOffset = Number.isFinite(armedUntil) && armedUntil > 0
+        ? (armedUntil - remaining * 1000) - Date.now()
+        : 0;
+    } else {
+      liveClockOffset = 0;
+    }
+  }
+  TP.syncLiveClock = syncLiveClock;
+
+  function liveRemainingSeconds(live) {
+    if (!live || !live.armed) return 0;
+    const armedUntil = Number(live.armed_until);
+    if (Number.isFinite(armedUntil) && armedUntil > 0) {
+      return Math.max(0, Math.ceil((armedUntil - (Date.now() + liveClockOffset)) / 1000));
+    }
+    return Math.max(0, Math.ceil(Number(live.remaining_seconds) || 0));
+  }
+
+  function liveIsArmed(live) {
+    return !!(live && live.armed && liveRemainingSeconds(live) > 0);
+  }
+
   // ================================================================ research
   async function loadResearch() {
     const r = await api('/api/terminal/research');
@@ -144,6 +175,7 @@
     const results = await Promise.all([api('/api/terminal/connections'), api('/api/terminal/summary')]);
     state.connections = results[0];
     state.summary = results[1];
+    syncLiveClock((results[0] && results[0].live) || (results[1] && results[1].live));
     applyShell();
     renderConnections();
   }
@@ -199,17 +231,20 @@
     }
 
     // live broker
+    const brokerLabel = live.broker_label || (live.broker === 'alpaca' ? 'Alpaca' : 'Public.com');
+    const armed = liveIsArmed(live);
+    const remaining = liveRemainingSeconds(live);
     const liveEl = $('#conn-live');
     if (liveEl) {
       const badgeCls = live.submit_unlocked ? (live.real_money ? 'badge-live' : 'badge-warn') : 'badge-locked';
-      let html = '<div class="card-head"><div><h2>Live broker · Alpaca</h2><p class="card-sub">Limit-only gateway with server env gates and session arming.</p></div>' +
+      let html = '<div class="card-head"><div><h2>Live broker · ' + esc(brokerLabel) + '</h2><p class="card-sub">Limit-only gateway with real-money confirmation, session arming, and server env gates.</p></div>' +
         '<span class="badge ' + badgeCls + '">' + esc(live.mode_label || 'Locked') + '</span></div>';
-      html += stackRow('Broker', 'Alpaca Trading API v2');
-      html += stackRow('Environment', esc(live.environment || 'paper'));
+      html += stackRow('Broker', live.broker === 'alpaca' ? 'Alpaca Trading API v2' : 'Public.com Trading API');
+      html += stackRow('Environment', live.broker === 'public' ? 'live (real money)' : esc(live.environment || 'paper'));
       html += stackRow('API keys', live.configured ? '<span class="pos">Configured on server</span>' : '<span class="muted">Missing</span>');
       html += stackRow('Env gate', live.gate_ok ? '<span class="pos">Unlocked</span>' : '<span class="muted">Locked</span>');
       html += stackRow('Order path', live.submit_unlocked ? '<span class="pos">Unlocked</span>' : '<span class="muted">Locked</span>');
-      html += stackRow('Session', live.armed ? '<span class="badge badge-armed">ARMED · ' + esc(String(live.remaining_seconds || 0)) + 's left</span>' : '<span class="badge badge-locked">NOT ARMED</span>');
+      html += stackRow('Session', armed ? '<span id="conn-live-session-badge" class="badge badge-armed">ARMED · ' + esc(String(remaining)) + 's left</span>' : '<span class="badge badge-locked">NOT ARMED</span>');
       html += stackRow('Credential test', live.verified_with_credentials ? '<span class="pos">Verified</span>' : '<span class="warn">Not verified (mock tests only)</span>');
       if ((live.reasons || []).length) {
         html += '<div class="fine-print warn">To unlock:</div><ul class="conn-list">' + live.reasons.map((s) => '<li>' + esc(s) + '</li>').join('') + '</ul>';
@@ -220,17 +255,22 @@
     }
 
     // arm controls
-    const armForm = $('#conn-arm-form');
-    if (armForm) armForm.hidden = !live.submit_unlocked;
+    const unlockBtn = $('#conn-unlock-btn');
+    if (unlockBtn) {
+      unlockBtn.disabled = false;
+      unlockBtn.textContent = armed ? 'Manage live session' : 'Unlock live trading';
+      unlockBtn.title = live.submit_unlocked ? 'Open the live unlock dialog' : 'View the server settings needed to unlock live trading';
+    }
     const disarmBtn = $('#conn-disarm-btn');
-    if (disarmBtn) disarmBtn.hidden = !live.armed;
+    if (disarmBtn) disarmBtn.hidden = !armed;
     const testBtn = $('#conn-live-test');
-    if (testBtn) testBtn.disabled = !live.configured;
-    const phraseInput = $('#conn-arm-phrase');
-    if (phraseInput) phraseInput.placeholder = 'Type "' + (live.arm_phrase || 'ARM LIVE TRADING') + '" exactly';
+    if (testBtn) {
+      testBtn.disabled = !live.configured;
+      testBtn.textContent = 'Test ' + brokerLabel + ' connection';
+    }
 
     // live order gate
-    const canSubmit = !!(live.submit_unlocked && live.armed);
+    const canSubmit = !!(live.submit_unlocked && armed);
     const submitBtn = $('#live-submit-btn');
     if (submitBtn) submitBtn.disabled = !canSubmit;
     const wrap = $('#live-order-wrap');
@@ -247,6 +287,12 @@
         gateBadge.textContent = 'LOCKED';
         gateBadge.className = 'badge badge-locked';
       }
+    }
+    const liveNote = $('#live-order-note');
+    if (liveNote) {
+      liveNote.textContent = live.broker === 'alpaca'
+        ? 'Real-money orders go to Alpaca when ALPACA_ENV=live. With ALPACA_ENV=paper they go to Alpaca\'s paper endpoint. Keys stay in server env; the browser never sees them. This adapter was verified with mocked HTTP only, not against a funded account.'
+        : 'Public.com live brokerage uses real money. Limit DAY orders for stocks/ETFs, single-leg OCC options, and crypto. The server exchanges PUBLIC_API_SECRET for a short-lived bearer token; the browser never sees keys. This adapter was verified with mocked HTTP only, not against a funded account.';
     }
 
     // last live message
@@ -302,41 +348,194 @@
     }
   }
 
-  async function onArm(event) {
+  function liveState() {
+    return ((state.connections && state.connections.live) || (state.summary && state.summary.live) || {});
+  }
+
+  function liveBrokerLabel(live) {
+    return live.broker_label || (live.broker === 'alpaca' ? 'Alpaca' : 'Public.com');
+  }
+
+  function setLiveModalResult(text, kind) {
+    const el = $('#live-modal-result');
+    if (!el) return;
+    el.innerHTML = text ? '<span class="' + (kind === 'err' ? 'neg' : 'pos') + '">' + esc(text) + '</span>' : '';
+  }
+
+  function syncLiveUnlockButton() {
+    const live = liveState();
+    const phrase = $('#live-modal-phrase');
+    const confirm = $('#live-modal-confirm');
+    const btn = $('#live-modal-unlock-btn');
+    if (!btn) return;
+    btn.disabled = !(live.submit_unlocked && phrase && confirm && confirm.checked && phrase.value.trim());
+  }
+
+  function renderLiveModal() {
+    const live = liveState();
+    const label = liveBrokerLabel(live);
+    const armed = liveIsArmed(live);
+    const remaining = liveRemainingSeconds(live);
+    const brokerEl = $('#live-modal-broker');
+    if (brokerEl) brokerEl.textContent = 'Live broker · ' + label + (live.real_money ? ' · real money' : live.environment === 'paper' ? ' · paper endpoint' : '');
+    const statusEl = $('#live-modal-status');
+    if (statusEl) {
+      const badgeCls = live.submit_unlocked ? (live.real_money ? 'badge-live' : 'badge-warn') : 'badge-locked';
+      let html = stackRow('Mode', '<span class="badge ' + badgeCls + '">' + esc(live.mode_label || 'Locked') + '</span>');
+      html += stackRow('API keys', live.configured ? '<span class="pos">Configured on server</span>' : '<span class="muted">Missing</span>');
+      html += stackRow('Env gate', live.gate_ok ? '<span class="pos">Unlocked</span>' : '<span class="muted">Locked</span>');
+      html += stackRow('Session', armed ? '<span id="live-modal-session-badge" class="badge badge-armed">ARMED · ' + esc(String(remaining)) + 's left</span>' : '<span class="badge badge-locked">NOT ARMED</span>');
+      html += stackRow('Credential test', live.verified_with_credentials ? '<span class="pos">Verified</span>' : '<span class="warn">Not verified (mock tests only)</span>');
+      statusEl.innerHTML = html;
+    }
+    const reasonsEl = $('#live-modal-reasons');
+    if (reasonsEl) {
+      const reasons = live.reasons || [];
+      reasonsEl.innerHTML = reasons.length
+        ? '<strong class="warn">Server setup needed before unlock:</strong><ul class="conn-list">' + reasons.map((s) => '<li>' + esc(s) + '</li>').join('') + '</ul>'
+        : '';
+    }
+    const policyEl = $('#live-modal-policy');
+    if (policyEl) policyEl.textContent = live.order_policy || 'Limit orders only. Every armed attempt is audited.';
+    const phrase = $('#live-modal-phrase');
+    const confirm = $('#live-modal-confirm');
+    const confirmText = $('#live-modal-confirm-text');
+    const armedBox = $('#live-modal-armed');
+    const armedText = $('#live-modal-armed-text');
+    const form = $('#live-modal-form');
+    const unlocked = !!live.submit_unlocked;
+    if (phrase) {
+      phrase.disabled = !unlocked;
+      phrase.placeholder = 'Type "' + (live.arm_phrase || 'ARM LIVE TRADING') + '" exactly';
+    }
+    if (confirm) confirm.disabled = !unlocked;
+    if (confirmText) {
+      if (live.broker === 'public') {
+        confirmText.textContent = 'I understand this unlocks real-money order routing to Public.com. Each order needs a second real-money confirmation.';
+      } else if (live.real_money) {
+        confirmText.textContent = 'I understand this unlocks real-money order routing to Alpaca. Each order needs a second real-money confirmation.';
+      } else {
+        confirmText.textContent = 'I understand this arms an external Alpaca paper session. Orders go to the Alpaca paper endpoint.';
+      }
+    }
+    if (armedBox) armedBox.hidden = !armed;
+    if (armedText) {
+      armedText.textContent = armed
+        ? 'Session armed for ' + String(remaining) + 's. ' + (live.real_money ? 'The live order ticket is enabled for real-money orders with a second confirmation.' : 'The external paper order ticket is enabled.') + ' Disarm when finished.'
+        : '';
+    }
+    if (form) form.hidden = armed;
+    const btn = $('#live-modal-unlock-btn');
+    if (btn) btn.textContent = unlocked ? 'Unlock live trading' : 'Server setup needed';
+    syncLiveUnlockButton();
+  }
+
+  async function openLiveModal() {
+    const modal = $('#live-modal');
+    if (!modal) return;
+    if (!state.connections) {
+      try { await loadConnections(); } catch (err) { toast(err.message, 'err'); return; }
+    }
+    setLiveModalResult('', 'ok');
+    const phrase = $('#live-modal-phrase');
+    if (phrase) phrase.value = '';
+    const confirm = $('#live-modal-confirm');
+    if (confirm) confirm.checked = false;
+    modal.hidden = false;
+    renderLiveModal();
+    if (phrase && !phrase.disabled) {
+      setTimeout(() => { try { phrase.focus(); } catch (err) { /* ignore */ } }, 20);
+    }
+  }
+
+  function closeLiveModal() {
+    const modal = $('#live-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  async function onLiveUnlockSubmit(event) {
     event.preventDefault();
-    const input = $('#conn-arm-phrase');
-    const btn = $('#conn-arm-btn');
-    const phrase = input ? input.value : '';
+    const live = liveState();
+    const phraseEl = $('#live-modal-phrase');
+    const confirmEl = $('#live-modal-confirm');
+    const btn = $('#live-modal-unlock-btn');
+    if (!live.submit_unlocked) {
+      toast('Live routing is locked by server settings. Set the missing env vars first.', 'err');
+      return;
+    }
+    const phrase = phraseEl ? phraseEl.value : '';
     if (!phrase.trim()) { toast('Type the arm phrase exactly.', 'err'); return; }
+    if (!(confirmEl && confirmEl.checked)) { toast('Tick the real-money confirmation box first.', 'err'); return; }
     let ok = false;
-    await withBusy(btn, 'Arming…', async () => {
+    await withBusy(btn, 'Unlocking…', async () => {
       try {
-        await api('/api/terminal/live/arm', { method: 'POST', body: { phrase: phrase } });
+        await api('/api/terminal/live/arm', { method: 'POST', body: { phrase: phrase, confirm_real_money: true } });
         ok = true;
-      } catch (err) { toast(err.message, 'err'); setConnMsg(err.message, 'err'); }
+      } catch (err) {
+        setLiveModalResult(err.message, 'err');
+        toast(err.message, 'err');
+      }
     });
-    if (!ok) return;
-    if (input) input.value = '';
-    setConnMsg('', 'ok');
+    if (!ok) { renderLiveModal(); return; }
+    if (phraseEl) phraseEl.value = '';
+    if (confirmEl) confirmEl.checked = false;
+    closeLiveModal();
+    setConnMsg('Live session armed. It expires automatically.', 'ok');
     toast('Live session armed. It expires automatically.', 'ok');
     await loadConnections().catch(() => {});
     reloadSummary().catch(() => {});
   }
 
-  async function onDisarm() {
-    const btn = $('#conn-disarm-btn');
+  async function disarmLive(btn) {
     let ok = false;
     await withBusy(btn, 'Disarming…', async () => {
       try {
         await api('/api/terminal/live/disarm', { method: 'POST', body: {} });
         ok = true;
-      } catch (err) { toast(err.message, 'err'); setConnMsg(err.message, 'err'); }
+      } catch (err) {
+        toast(err.message, 'err');
+        setConnMsg(err.message, 'err');
+        setLiveModalResult(err.message, 'err');
+      }
     });
     if (!ok) return;
     setConnMsg('Live session disarmed.', 'ok');
     toast('Live session disarmed.', 'ok');
+    closeLiveModal();
     await loadConnections().catch(() => {});
     reloadSummary().catch(() => {});
+  }
+
+  let liveConfirmResolve = null;
+
+  function closeLiveConfirm(result) {
+    const modal = $('#live-confirm-modal');
+    if (modal) modal.hidden = true;
+    const resolve = liveConfirmResolve;
+    liveConfirmResolve = null;
+    if (resolve) resolve(!!result);
+  }
+
+  function openLiveConfirm(detail, confirmLabel) {
+    return new Promise((resolve) => {
+      if (liveConfirmResolve) { const previous = liveConfirmResolve; liveConfirmResolve = null; previous(false); }
+      liveConfirmResolve = resolve;
+      const modal = $('#live-confirm-modal');
+      if (!modal) { liveConfirmResolve = null; resolve(false); return; }
+      const detailEl = $('#live-confirm-detail');
+      if (detailEl) detailEl.textContent = detail;
+      const check = $('#live-confirm-check');
+      if (check) check.checked = false;
+      const submit = $('#live-confirm-submit');
+      if (submit) { submit.disabled = true; submit.textContent = confirmLabel || 'Submit real-money order'; }
+      modal.hidden = false;
+    });
+  }
+
+  function syncLiveConfirm() {
+    const check = $('#live-confirm-check');
+    const submit = $('#live-confirm-submit');
+    if (submit) submit.disabled = !(check && check.checked);
   }
 
   async function onLiveTest() {
@@ -345,10 +544,14 @@
     await withBusy(btn, 'Testing…', async () => {
       try {
         const res = await api('/api/terminal/live/test', { method: 'POST', body: {} });
-        const msg = 'Alpaca connection OK · ' + (res.environment || '') + (res.real_money ? ' (real money)' : ' (paper)') +
-          ' · status ' + (res.status || 'n/a') + ' · buying power ' + fmtMoney(res.buying_power) + ' · cash ' + fmtMoney(res.cash);
+        const label = liveBrokerLabel(res);
+        const envText = res.broker === 'public' ? 'live (real money)' : (res.environment || '') + (res.real_money ? ' (real money)' : ' (paper)');
+        let msg = label + ' connection OK · ' + envText + ' · status ' + (res.status || 'n/a') +
+          ' · buying power ' + fmtMoney(res.buying_power) + ' · cash ' + fmtMoney(res.cash);
+        if (res.equity !== null && res.equity !== undefined) msg += ' · equity ' + fmtMoney(res.equity);
+        if (res.options_trading_level) msg += ' · options ' + res.options_trading_level;
         setConnMsg(msg, 'ok');
-        toast('Alpaca connection OK.', 'ok');
+        toast(label + ' connection OK.', 'ok');
         ok = true;
       } catch (err) {
         setConnMsg(err.message, 'err');
@@ -358,17 +561,57 @@
     if (btn && !ok) btn.disabled = !(state.connections && state.connections.live && state.connections.live.configured);
   }
 
+  function updateLiveCountdown() {
+    const live = liveState();
+    if (!live || !live.armed) return;
+    const remaining = liveRemainingSeconds(live);
+    if (remaining > 0) {
+      const connBadge = $('#conn-live-session-badge');
+      if (connBadge) connBadge.textContent = 'ARMED · ' + remaining + 's left';
+      const modalBadge = $('#live-modal-session-badge');
+      if (modalBadge) modalBadge.textContent = 'ARMED · ' + remaining + 's left';
+      const armedText = $('#live-modal-armed-text');
+      if (armedText) {
+        armedText.textContent = 'Session armed for ' + remaining + 's. ' + (live.real_money ? 'The live order ticket is enabled for real-money orders with a second confirmation.' : 'The external paper order ticket is enabled.') + ' Disarm when finished.';
+      }
+      return;
+    }
+    if (liveExpiryNotified) return;
+    liveExpiryNotified = true;
+    const expired = Object.assign({}, live, { armed: false, armed_until: null, remaining_seconds: 0 });
+    if (state.connections) state.connections.live = expired;
+    if (state.summary && state.summary.live) {
+      state.summary.live = expired;
+      applyShell();
+    }
+    renderConnections();
+    const modal = $('#live-modal');
+    if (modal && !modal.hidden) renderLiveModal();
+    toast('Live session expired. Unlock live trading again to send orders.', 'err');
+    loadConnections().catch(() => {});
+  }
+
+  function syncLiveAssetFields() {
+    const asset = $('#live-asset');
+    const field = $('#live-open-close-field');
+    if (!field || !asset) return;
+    field.hidden = asset.value !== 'option';
+  }
+
   async function onLiveOrder(event) {
     event.preventDefault();
-    const live = (state.connections && state.connections.live) || {};
-    if (!(live.submit_unlocked && live.armed)) {
+    const live = liveState();
+    const label = liveBrokerLabel(live);
+    if (!(live.submit_unlocked && liveIsArmed(live))) {
       toast('Live routing is locked. Unlock the server gates and arm the session first.', 'err');
       return;
     }
+    const openCloseEl = $('#live-open-close');
     const body = {
       asset_class: $('#live-asset').value,
       symbol: $('#live-symbol').value.trim(),
       side: $('#live-side').value,
+      open_close: openCloseEl ? openCloseEl.value : 'open',
       quantity: Number($('#live-qty').value),
       limit_price: Number($('#live-limit').value),
     };
@@ -377,8 +620,12 @@
       return;
     }
     if (live.real_money) {
-      const ok = window.confirm('Submit a REAL-MONEY limit order to Alpaca?\n\n' + body.side.toUpperCase() + ' ' + body.quantity + ' ' + body.symbol + ' @ limit ' + body.limit_price + '\n\nThis can place a real order.');
+      const detail = label + ' REAL-MONEY limit order\n\n' + body.side.toUpperCase() + ' ' + body.quantity + ' ' + body.symbol +
+        ' @ limit ' + body.limit_price + (body.asset_class === 'option' ? ' · ' + String(body.open_close).toUpperCase() : '') +
+        '\n\nThis can place a real order. Check your ' + label + ' account after submitting.';
+      const ok = await openLiveConfirm(detail, 'Submit real-money order');
       if (!ok) return;
+      body.confirm_real_money = true;
     }
     const btn = $('#live-submit-btn');
     let done = false;
@@ -418,12 +665,52 @@
         reloadSummary().then(() => TP.refreshCurrent()).catch(() => {});
       }
     });
-    const armForm = $('#conn-arm-form');
-    if (armForm) armForm.addEventListener('submit', onArm);
+    const openLive = (event) => {
+      if (event) event.preventDefault();
+      openLiveModal();
+    };
+    const topUnlock = $('#live-unlock-btn');
+    if (topUnlock) topUnlock.addEventListener('click', openLive);
+    const connUnlock = $('#conn-unlock-btn');
+    if (connUnlock) connUnlock.addEventListener('click', openLive);
     const disarmBtn = $('#conn-disarm-btn');
-    if (disarmBtn) disarmBtn.addEventListener('click', onDisarm);
+    if (disarmBtn) disarmBtn.addEventListener('click', () => disarmLive(disarmBtn));
+    const modalDisarm = $('#live-modal-disarm-btn');
+    if (modalDisarm) modalDisarm.addEventListener('click', () => disarmLive(modalDisarm));
+    const liveModalClose = $('#live-modal-close');
+    if (liveModalClose) liveModalClose.addEventListener('click', closeLiveModal);
+    const liveModalCancel = $('#live-modal-cancel-btn');
+    if (liveModalCancel) liveModalCancel.addEventListener('click', closeLiveModal);
+    const liveModal = $('#live-modal');
+    if (liveModal) liveModal.addEventListener('click', (event) => { if (event.target === liveModal) closeLiveModal(); });
+    const liveModalForm = $('#live-modal-form');
+    if (liveModalForm) liveModalForm.addEventListener('submit', onLiveUnlockSubmit);
+    const modalPhrase = $('#live-modal-phrase');
+    if (modalPhrase) modalPhrase.addEventListener('input', syncLiveUnlockButton);
+    const modalConfirm = $('#live-modal-confirm');
+    if (modalConfirm) modalConfirm.addEventListener('change', syncLiveUnlockButton);
+
+    const confirmModal = $('#live-confirm-modal');
+    if (confirmModal) confirmModal.addEventListener('click', (event) => { if (event.target === confirmModal) closeLiveConfirm(false); });
+    const confirmCheck = $('#live-confirm-check');
+    if (confirmCheck) confirmCheck.addEventListener('change', syncLiveConfirm);
+    const confirmSubmit = $('#live-confirm-submit');
+    if (confirmSubmit) confirmSubmit.addEventListener('click', () => closeLiveConfirm(true));
+    const confirmCancel = $('#live-confirm-cancel');
+    if (confirmCancel) confirmCancel.addEventListener('click', () => closeLiveConfirm(false));
+    const confirmClose = $('#live-confirm-close');
+    if (confirmClose) confirmClose.addEventListener('click', () => closeLiveConfirm(false));
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      if (confirmModal && !confirmModal.hidden) { closeLiveConfirm(false); return; }
+      if (liveModal && !liveModal.hidden) closeLiveModal();
+    });
+
     const testBtn = $('#conn-live-test');
     if (testBtn) testBtn.addEventListener('click', onLiveTest);
+    const liveAsset = $('#live-asset');
+    if (liveAsset) liveAsset.addEventListener('change', syncLiveAssetFields);
+    syncLiveAssetFields();
     const liveForm = $('#live-form');
     if (liveForm) liveForm.addEventListener('submit', onLiveOrder);
   }
@@ -470,6 +757,7 @@
       if (state.token === undefined) return;
       TP.refreshOverview().catch(() => {});
     }, 30000);
+    setInterval(updateLiveCountdown, 1000);
 
     const initial = String(window.location.hash || '').replace('#', '');
     const start = TP.viewNames.includes(initial) ? initial : 'overview';

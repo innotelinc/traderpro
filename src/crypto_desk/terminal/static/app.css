@@ -420,9 +420,16 @@ select option { background: #0b1322; color: var(--text); }
 .toast.show { opacity: 1; transform: none; }
 .toast.ok { border-color: rgba(52, 211, 153, 0.45); }
 .toast.err { border-color: rgba(251, 113, 133, 0.5); }
-.modal { position: fixed; inset: 0; z-index: 90; background: rgba(2, 6, 12, 0.7); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 1.2rem; }
-.modal-card { width: min(480px, 100%); background: linear-gradient(180deg, #0f1a2c, #0a1322); border: 1px solid var(--line-strong); border-radius: 14px; padding: 1.1rem; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5); }
+.modal { position: fixed; inset: 0; z-index: 90; background: rgba(2, 6, 12, 0.7); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 1.2rem; overflow-y: auto; }
+.modal-card { width: min(480px, 100%); margin: auto; background: linear-gradient(180deg, #0f1a2c, #0a1322); border: 1px solid var(--line-strong); border-radius: 14px; padding: 1.1rem; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5); }
+#modal { z-index: 100; }
 .modal-card .stack { gap: 0.75rem; }
+#live-modal .modal-card, #live-confirm-modal .modal-card { width: min(560px, 100%); }
+.live-confirm-check { display: flex; align-items: flex-start; gap: 0.55rem; font-size: 0.8rem; color: var(--text); line-height: 1.45; cursor: pointer; }
+.live-confirm-check input[type="checkbox"] { width: 16px; height: 16px; margin-top: 0.12rem; flex: none; accent-color: var(--red); }
+.corr-table th, .corr-table td { text-align: center; }
+.corr-table th:first-child, .corr-table td:first-child { text-align: left; }
+.corr-table th .fine-print { text-transform: none; letter-spacing: 0; font-weight: 400; }
 
 /* ---------------- Responsive ---------------- */
 @media (max-width: 1180px) {

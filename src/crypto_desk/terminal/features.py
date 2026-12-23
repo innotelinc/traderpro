@@ -32,7 +32,7 @@ FEATURE_MIGRATIONS: tuple[dict[str, str], ...] = (
         "repo": "QuantConnect/Lean",
         "url": "https://github.com/QuantConnect/Lean",
         "source_focus": "Multi-asset algorithmic engine, portfolio construction, risk management.",
-        "migrated": "Crypto, stock, ETF, and option analytics in one terminal; independent risk manager; order ticket with position and exposure limits.",
+        "migrated": "Crypto, stock, ETF, and option analytics in one terminal; independent risk manager; order ticket with position and exposure limits; watchlist correlation and overlap monitor in Risk.",
         "status": "partial",
     },
     {
@@ -74,14 +74,14 @@ FEATURE_MIGRATIONS: tuple[dict[str, str], ...] = (
         "repo": "Fincept-Corporation/FinceptTerminal",
         "url": "https://github.com/Fincept-Corporation/FinceptTerminal",
         "source_focus": "Financial terminal UI, analytics, research, and data dashboards.",
-        "migrated": "Dark trading workstation UI, candlestick charts, Sniper scanner, option-chain analytics with greeks and IV, risk calculator, research view.",
+        "migrated": "Dark trading workstation UI, candlestick charts, Sniper scanner, option-chain analytics with greeks and IV, risk calculator, watchlist correlation heat table, research view.",
         "status": "partial",
     },
     {
         "repo": "openbq-org/OpenBB",
         "url": "https://github.com/openbq-org/OpenBB",
         "source_focus": "Open investment research platform and multi-asset public data.",
-        "migrated": "Multi-provider public data (OKX, Yahoo Finance chart, MarketData.app), daily report, macro/news pulse from stored RSS.",
+        "migrated": "Multi-provider public data (OKX, Yahoo Finance chart, MarketData.app), aligned public daily candles for the Risk correlation monitor, daily report, macro/news pulse from stored RSS.",
         "status": "partial",
     },
     {
@@ -101,16 +101,18 @@ FEATURE_MIGRATIONS: tuple[dict[str, str], ...] = (
     {
         "repo": "innotelinc/cashflow",
         "url": "https://github.com/innotelinc/cashflow",
-        "source_focus": "User-named private project (GitHub returned 404 without access).",
-        "migrated": "Portfolio cashflow ledger: starting cash, buy/sell notional, fees, realized PnL, and cash for both paper books.",
-        "status": "partial",
+        "source_focus": "Options-income paper workspace: Public.com live routing, quote-quality gates, real-money confirmation, wheel/income planner, and cashflow risk summaries.",
+        "migrated": "Public.com live gateway (secret-to-token exchange, account lookup, limit stock/ETF/option/crypto orders, real-money confirmation on unlock and every order); cashflow-style option quote-quality flags and wheel planner for US options; two-book paper cashflow ledger (starting cash, buy/sell notional, fees, realized PnL, cash).",
+        "status": "implemented",
     },
 )
 
 MIGRATION_NOTE = (
-    "Feature-level adaptations only. No repository was vendored or copied wholesale. "
-    "Not included: market making, colocated low-latency execution, RL model zoo, full "
-    "multi-leg options routing, and options chain history."
+    "Feature-level adaptations only. No repository was vendored or copied wholesale. All 14 "
+    "named projects have adapted features; status 'partial' means only part of the source scope "
+    "is adapted. Not included: market making, colocated low-latency execution, RL model zoo, "
+    "multi-leg options routing, and options chain history. Live broker adapters are mock-tested "
+    "only and not verified against funded accounts."
 )
 
 

@@ -12,6 +12,23 @@
     state.summary = results[1];
     applyShell();
     renderRisk();
+    // The correlation monitor calls public candle providers; never hold up the risk panels for it.
+    loadCorrelation().catch(() => {});
+  }
+
+  async function loadCorrelation() {
+    let timer = null;
+    try {
+      const timeout = new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Correlation request timed out after 20 seconds.')), 20000);
+      });
+      state.correlation = await Promise.race([api('/api/terminal/correlation'), timeout]);
+    } catch (err) {
+      state.correlation = { error: (err && err.message) || String(err) };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    renderCorrelation();
   }
 
   function fmtPolicyValue(key, value) {
@@ -83,6 +100,69 @@
       }
     }
     calcRisk();
+  }
+
+  function renderCorrelation() {
+    const data = state.correlation || {};
+    const box = $('#risk-corr');
+    const badge = $('#risk-corr-badge');
+    const pairsEl = $('#risk-corr-pairs');
+    const notesEl = $('#risk-corr-notes');
+    if (!box) return;
+    if (data.error) {
+      if (badge) { badge.textContent = 'UNAVAILABLE'; badge.className = 'badge badge-warn'; }
+      box.innerHTML = '<div class="empty">Correlation monitor unavailable: ' + esc(data.error) + '</div>';
+      if (pairsEl) pairsEl.innerHTML = '';
+      if (notesEl) notesEl.textContent = '';
+      return;
+    }
+    const symbols = data.symbols || [];
+    const matrix = data.matrix || [];
+    if (!symbols.length) {
+      if (badge) { badge.textContent = 'NO SYMBOLS'; badge.className = 'badge badge-locked'; }
+      box.innerHTML = '<div class="empty">Add watchlist symbols to build the correlation monitor.</div>';
+      if (pairsEl) pairsEl.innerHTML = '';
+      if (notesEl) notesEl.textContent = data.notes || '';
+      return;
+    }
+    const label = String(data.overlap_label || 'Unavailable');
+    if (badge) {
+      badge.textContent = label.toUpperCase();
+      badge.className = 'badge ' + (data.average_correlation === null || data.average_correlation === undefined
+        ? 'badge-locked' : label === 'High overlap' ? 'badge-error' : label === 'Moderate overlap' ? 'badge-warn' : 'badge-ok');
+    }
+    const header = '<tr><th>Symbol</th>' + symbols.map((s) => {
+      const vol = s.annualized_volatility === null || s.annualized_volatility === undefined ? '' : '<br><span class="fine-print">vol ' + esc(fmtPct(s.annualized_volatility, 1, false)) + '</span>';
+      return '<th title="' + esc((s.name || '') + (s.ok ? '' : ' · ' + (s.error || 'unavailable'))) + '">' + esc(s.symbol || '?') + vol + '</th>';
+    }).join('') + '</tr>';
+    const body = symbols.map((s, i) => {
+      const cells = symbols.map((_other, j) => {
+        const v = (matrix[i] || [])[j];
+        if (v === null || v === undefined) return '<td class="num muted">—</td>';
+        const cls = i === j ? 'muted' : v >= (data.high_correlation_threshold || 0.8) ? 'neg' : v >= 0.4 ? 'warn' : 'pos';
+        return '<td class="num ' + cls + '">' + esc(Number(v).toFixed(2)) + '</td>';
+      }).join('');
+      return '<tr><td><strong>' + esc(s.symbol || '?') + '</strong>' + (s.ok ? '' : ' <span class="badge badge-locked">N/A</span>') + '</td>' + cells + '</tr>';
+    }).join('');
+    box.innerHTML = '<table class="data-table corr-table"><thead>' + header + '</thead><tbody>' + body + '</tbody></table>';
+
+    if (pairsEl) {
+      const chips = [];
+      if (data.average_correlation !== null && data.average_correlation !== undefined) {
+        chips.push('<span class="chip chip-muted">Average ' + esc(Number(data.average_correlation).toFixed(2)) + ' · ' + esc(String(data.observations || 0)) + ' daily returns</span>');
+      }
+      (data.high_pairs || []).forEach((p) => {
+        chips.push('<span class="chip chip-muted"><span class="neg">High overlap</span> ' + esc(p.a) + ' / ' + esc(p.b) + ' · ' + esc(Number(p.correlation).toFixed(2)) + '</span>');
+      });
+      if (!(data.high_pairs || []).length && data.average_correlation !== null && data.average_correlation !== undefined) {
+        chips.push('<span class="chip chip-muted">No pairs at or above ' + esc(Number(data.high_correlation_threshold || 0.8).toFixed(2)) + '</span>');
+      }
+      pairsEl.innerHTML = chips.join('');
+    }
+    if (notesEl) {
+      const reasons = (data.reasons || []).join(' ');
+      notesEl.textContent = [data.notes || '', reasons].filter(Boolean).join(' ');
+    }
   }
 
   function calcRisk() {

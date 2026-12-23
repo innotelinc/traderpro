@@ -646,6 +646,7 @@ def test_live_gateway_locked_until_gates_and_arm(db):
         live.LIVE_GATE_ENV: live.LIVE_GATE_VALUE,
     }
     ready = live.live_readiness(env)
+    assert ready["broker"] == "alpaca"
     assert ready["submit_unlocked"] is True and ready["real_money"] is False
     assert ready["max_order_notional"] == pytest.approx(5000.0)
     assert live.live_max_order_notional({"DESK_LIVE_MAX_NOTIONAL": "2500"}) == pytest.approx(2500.0)
@@ -709,8 +710,13 @@ def test_live_gateway_locked_until_gates_and_arm(db):
     live_env = dict(env, ALPACA_ENV="live")
     gateway_live = live.AlpacaGateway(env=live_env, transport=transport)
     state_live = live.LiveArmState()
-    state_live.arm(live.LIVE_ARM_PHRASE, gateway_live.readiness())
-    real = live.submit_live_order(db, state_live, gateway_live, order)
+    with pytest.raises(ValueError):
+        state_live.arm(live.LIVE_ARM_PHRASE, gateway_live.readiness())
+    state_live.arm(live.LIVE_ARM_PHRASE, gateway_live.readiness(), confirm_real_money=True)
+    with pytest.raises(ValueError) as excinfo:
+        live.submit_live_order(db, state_live, gateway_live, order)
+    assert "explicit confirmation" in str(excinfo.value)
+    real = live.submit_live_order(db, state_live, gateway_live, dict(order, confirm_real_money=True))
     assert real["mode"] == "live" and real["real_money"] is True
     assert "api.alpaca.markets" in calls[-1][1] and "paper-api" not in calls[-1][1]
 

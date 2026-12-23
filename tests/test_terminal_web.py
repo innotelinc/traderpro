@@ -108,6 +108,13 @@ def test_writes_with_token_ticket_and_sniper_scan(terminal_server):
     assert any(p["symbol"] == "BTC/USDT" for p in portfolio["ticket"]["positions"])
     assert portfolio["ticket"]["cashflow"]["fees_paid"] > 0
 
+    code, _, body = _request(base, "/api/terminal/correlation")
+    assert code == 200
+    corr = json.loads(body)
+    assert corr["timeframe"] == "1d" and corr["max_symbols"] == 6
+    assert len(corr["symbols"]) == 6 and len(corr["matrix"]) == 6
+    assert "not advice" in corr["notes"] and corr["as_of"]
+
     code, _, body = _request(base, "/api/terminal/sniper/scan", "POST", {
         "asset_class": "crypto", "filters": {"min_score": 0, "allow_short": False},
     }, AUTH)
@@ -215,21 +222,28 @@ def test_automation_rule_places_simulated_ticket_order_via_api(terminal_server):
 
 def test_live_api_locked_with_no_environment_gates(terminal_server, monkeypatch):
     base, _ = terminal_server
-    for name in ("ALPACA_API_KEY", "ALPACA_API_SECRET", "ALPACA_ENV", "DESK_LIVE_TRADING"):
+    for name in (
+        "PUBLIC_API_SECRET", "PUBLIC_COM_API_SECRET", "PUBLIC_ACCOUNT_ID", "PUBLIC_API_BASE_URL",
+        "DESK_LIVE_BROKER", "ALPACA_API_KEY", "ALPACA_API_SECRET", "ALPACA_ENV", "DESK_LIVE_TRADING",
+    ):
         monkeypatch.delenv(name, raising=False)
 
     code, _, body = _request(base, "/api/terminal/live/arm", "POST", {"phrase": "ARM LIVE TRADING"}, AUTH)
-    assert code == 403 and "ALPACA_API_KEY" in body
+    assert code == 403 and "PUBLIC_API_SECRET" in body
     code, _, body = _request(base, "/api/terminal/live/order", "POST", {
         "asset_class": "stock", "symbol": "AAPL", "side": "buy", "quantity": 1, "limit_price": 100,
     }, AUTH)
-    assert code == 403 and "ALPACA_API_KEY" in body
+    assert code == 403 and "PUBLIC_API_SECRET" in body
     code, _, body = _request(base, "/api/terminal/live/test", "POST", {}, AUTH)
     assert code == 403 and "not configured" in body
     code, _, body = _request(base, "/api/terminal/connections")
     assert code == 200
     conns = json.loads(body)
+    assert conns["live"]["broker"] == "public"
     assert conns["live"]["submit_unlocked"] is False and conns["live"]["armed"] is False
     assert conns["live"]["verified_with_credentials"] is False
+    assert conns["live"]["real_money"] is False
     assert len(conns["migrations"]) == 14
+    assert conns["migrations"][-1]["repo"] == "innotelinc/cashflow"
+    assert "Public.com" in conns["migrations"][-1]["migrated"]
     assert conns["execution_audits"] == []

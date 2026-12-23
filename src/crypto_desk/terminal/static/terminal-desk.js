@@ -4,7 +4,7 @@
   const TP = window.TP;
   const {
     $, $$, esc, num, api, toast, state, withBusy, showView,
-    fmtNum, fmtPrice, fmtPct, fmtCompact, fmtTs, fmtShortTs, fmtDate, fmtVolPts, fmtGreek,
+    fmtNum, fmtPrice, fmtPct, fmtMoney, fmtCompact, fmtTs, fmtShortTs, fmtDate, fmtVolPts, fmtGreek,
     kpiCard, statPill, assetClassLabel,
   } = TP;
 
@@ -281,6 +281,72 @@
     }
   }
 
+  function qualityBadge(quality) {
+    const q = quality || {};
+    const level = String(q.level || '');
+    const cls = level === 'good' ? 'badge-ok' : level === 'fair' ? 'badge-warn' : level === 'poor' ? 'badge-error' : 'badge-neutral';
+    const label = q.label || (level ? level + ' quote' : 'n/a');
+    const title = (q.flags || []).join('; ') || (q.score !== undefined ? 'Score ' + q.score : '');
+    return '<span class="badge ' + cls + '" title="' + esc(title) + '">' + esc(label) + '</span>';
+  }
+
+  function renderOptionsIncome(d) {
+    const card = $('#options-chain-card');
+    if (!card) return;
+    let box = $('#options-income');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'options-income';
+      box.className = 'subcard';
+      box.style.marginTop = '0.85rem';
+      const notes = $('#options-notes');
+      if (notes && notes.parentNode === card) card.insertBefore(box, notes);
+      else card.appendChild(box);
+    }
+    const inc = d && !d.error ? d.income : null;
+    if (!inc) {
+      box.innerHTML = '';
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const note = inc.note ? '<div class="fine-print">' + esc(inc.note) + '</div>' : '';
+    if (!inc.available) {
+      const reason = inc.reason || inc.note || 'No wheel candidates are available.';
+      if (String(d.asset_class || '') === 'stock_option') {
+        box.innerHTML = '<div class="card-head"><div><h2>Cashflow wheel planner</h2><p class="card-sub">Cash-secured puts and covered calls from quotes that pass the quality gate.</p></div><span class="badge badge-locked">NO CANDIDATES</span></div>' +
+          '<div class="empty">' + esc(reason) + '</div>' + note;
+      } else {
+        box.innerHTML = '<div class="empty">Cashflow wheel planner: ' + esc(reason) + '</div>';
+      }
+      return;
+    }
+    const putRows = inc.puts || [];
+    const callRows = inc.calls || [];
+    const tableHtml = (rows, collateralLabel) => {
+      const head = '<thead><tr><th>Contract</th><th class="num">Strike</th><th class="num">Bid</th><th class="num">Delta</th><th class="num">Ann. yield</th><th class="num">' + esc(collateralLabel) + '</th><th>Quality</th></tr></thead>';
+      const body = rows.map((r) => {
+        const q = { level: r.quality_level, label: (r.quality_level === 'good' ? 'Good quote' : r.quality_level === 'fair' ? 'Fair quote' : 'Poor quote'), score: r.quality_score, flags: [] };
+        return '<tr>' +
+          '<td class="contract-cell" title="' + esc(r.contract || '') + '">' + esc(r.contract || '—') + '</td>' +
+          '<td class="num">' + esc(fmtPrice(r.strike)) + '</td>' +
+          '<td class="num">' + esc(fmtPrice(r.bid)) + '</td>' +
+          '<td class="num">' + esc(fmtGreek(r.delta, 3)) + '</td>' +
+          '<td class="num">' + esc(fmtPct(r.annualized_yield, 1, false)) + '</td>' +
+          '<td class="num">' + esc(fmtMoney(r.collateral_usd)) + '</td>' +
+          '<td>' + qualityBadge(q) + '</td></tr>';
+      }).join('');
+      return '<div class="table-wrap"><table class="data-table">' + head + '<tbody>' + body + '</tbody></table></div>';
+    };
+    box.innerHTML = '<div class="card-head"><div><h2>Cashflow wheel planner</h2><p class="card-sub">Sell cash-secured puts, then covered calls if assigned. Top 3 by annualized premium yield. Descriptive only.</p></div><span class="badge badge-info">GROSS OF FEES</span></div>' +
+      '<div class="grid-2">' +
+      '<div><h3>Cash-secured puts</h3><p class="card-sub">Sell a put below spot to collect premium.</p>' +
+      (putRows.length ? tableHtml(putRows, 'Collateral') : '<div class="empty">No cash-secured put passed the quality, strike, and delta gates.</div>') + '</div>' +
+      '<div><h3>Covered calls</h3><p class="card-sub">Sell a call above spot against 100 shares.</p>' +
+      (callRows.length ? tableHtml(callRows, 'Shares cost') : '<div class="empty">No covered call passed the quality, strike, and delta gates.</div>') + '</div>' +
+      '</div>' + note;
+  }
+
   function renderOptions() {
     const o = state.options;
     const d = o.data;
@@ -293,6 +359,7 @@
       if (summaryEl) summaryEl.innerHTML = '<div class="card empty">Choose an underlying and load its option chain.</div>';
       if (ideaEl) ideaEl.hidden = true;
       if (cardEl) cardEl.hidden = true;
+      renderOptionsIncome(null);
       return;
     }
     const srcLabel = d.source ? String(d.source) : 'public';
@@ -303,6 +370,7 @@
       if (summaryEl) summaryEl.innerHTML = '<div class="card empty">Option chain unavailable: ' + esc(d.error) + '</div>';
       if (ideaEl) ideaEl.hidden = true;
       if (cardEl) cardEl.hidden = true;
+      renderOptionsIncome(null);
       return;
     }
     renderExpiryPicker(d);
@@ -328,7 +396,13 @@
     ];
     if (summaryEl) summaryEl.innerHTML = cards.join('');
     if (ideaEl) {
-      const tags = (d.tags || []).map((t) => '<span class="chip chip-violet">' + esc(t) + '</span>').join('');
+      const q = d.quote_quality;
+      let qualityChip = '';
+      if (q) {
+        const qCls = q.level === 'good' ? 'chip-green' : q.level === 'poor' ? 'chip-red' : 'chip-paper';
+        qualityChip = '<span class="chip ' + qCls + '" title="' + esc((q.flags || []).join('; ')) + '">Quotes: ' + esc(q.label || q.level || 'n/a') + ' · ' + esc(String(q.score === undefined || q.score === null ? '—' : q.score)) + '</span>';
+      }
+      const tags = qualityChip + (d.tags || []).map((t) => '<span class="chip chip-violet">' + esc(t) + '</span>').join('');
       ideaEl.innerHTML = '<div class="idea-title">' + esc(d.idea || 'Options read') + '</div>' +
         (tags ? '<div class="chips">' + tags + '</div>' : '') +
         '<div class="idea-detail">' + esc(d.idea_detail || '') + '</div>';
@@ -336,6 +410,7 @@
     }
     if (cardEl) cardEl.hidden = false;
     renderOptionsChain();
+    renderOptionsIncome(d);
     const notes = $('#options-notes');
     if (notes) notes.textContent = (d.notes ? d.notes + ' ' : '') + 'Descriptive analytics from public quotes. Not investment advice; verify liquidity and contract terms with your broker.';
   }
@@ -355,9 +430,10 @@
       wrap.innerHTML = '<div class="empty">No contracts match this filter.</div>';
       return;
     }
-    const head = '<thead><tr><th>Contract</th><th>Side</th><th class="num">Strike</th><th class="num">Bid</th><th class="num">Ask</th><th class="num">Mid</th><th class="num">IV</th><th class="num">Delta</th><th class="num">Gamma</th><th class="num">Theta</th><th class="num">Vega</th><th class="num">Volume</th><th class="num">OI</th></tr></thead>';
+    const head = '<thead><tr><th>Contract</th><th>Quality</th><th>Side</th><th class="num">Strike</th><th class="num">Bid</th><th class="num">Ask</th><th class="num">Mid</th><th class="num">IV</th><th class="num">Delta</th><th class="num">Gamma</th><th class="num">Theta</th><th class="num">Vega</th><th class="num">Volume</th><th class="num">OI</th></tr></thead>';
     const rows = contracts.map((c) => '<tr>' +
       '<td class="contract-cell" title="' + esc(c.contract) + '">' + esc(c.contract) + '</td>' +
+      '<td>' + qualityBadge(c.quality) + '</td>' +
       '<td class="option-side-' + (c.side === 'put' ? 'put' : 'call') + '">' + esc(c.side || '') + '</td>' +
       '<td class="num">' + esc(fmtPrice(c.strike)) + '</td>' +
       '<td class="num">' + esc(fmtPrice(c.bid)) + '</td>' +
