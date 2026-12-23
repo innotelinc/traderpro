@@ -22,7 +22,7 @@ from .db import Database
 from .news.service import ingest_news, recent_news
 from .notify.telegram import TelegramNotifier, format_report_notification
 from .paper.trader import PaperTrader, ensure_account, load_positions
-from .pipeline import daily_research_pipeline, run_scheduler
+from .pipeline import daily_research_pipeline, run_scheduler, run_paper_loop
 from .reports.daily import generate_daily_report
 from .research import run_research
 from .risk.policy import RiskPolicy
@@ -564,6 +564,9 @@ def _cmd_serve(args, settings: Settings, db: Database) -> int:
     host = args.host or os.environ.get("DESK_BIND_HOST", "127.0.0.1")
     port = int(args.port if args.port is not None else os.environ.get("PORT", "8000"))
     schedule_at = args.schedule_at or os.environ.get("DESK_SCHEDULE_AT") or None
+    paper_interval = float(args.paper_interval)
+    paper_refresh_days = int(args.paper_refresh_days)
+
     if schedule_at:
         kwargs = {
             "include_ml": bool(args.include_ml),
@@ -581,6 +584,39 @@ def _cmd_serve(args, settings: Settings, db: Database) -> int:
                 print(f"dashboard scheduler stopped: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
         threading.Thread(target=_scheduler, name="desk-scheduler", daemon=True).start()
+
+    def _paper_loop() -> None:
+        try:
+            run_paper_loop(
+                settings,
+                db,
+                symbols=settings.symbols,
+                interval=paper_interval,
+                refresh_days=paper_refresh_days,
+                notifier=TelegramNotifierFast(db),
+            )
+        except Exception as exc:  # noqa: BLE001 - keep the dashboard alive if the paper loop crashes
+            print(f"paper loop stopped: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+    def _run_paper_once() -> None:
+        try:
+            run_paper_once(
+                settings,
+                db,
+                symbols=settings.symbols,
+                refresh_days=paper_refresh_days,
+                notifier=TelegramNotifierFast(db),
+            )
+        except Exception as exc:  # noqa: BLE001 - keep the dashboard alive if this single run fails
+            print(f"paper run failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+    if args.run_now:
+        threading.Thread(target=_run_paper_once, name="desk-paper-run", daemon=True).start()
+        print(f"Running one paper cycle now (interval={paper_interval}s, refresh={paper_refresh_days}d)", flush=True)
+    else:
+        threading.Thread(target=_paper_loop, name="desk-paper-loop", daemon=True).start()
+        print(f"Continuous paper loop started (interval={paper_interval}s, refresh={paper_refresh_days}d)", flush=True)
+
     server = create_server(settings, host=host, port=port, db=db)
     print(f"Read-only dashboard: http://{host}:{port}/ (health: /healthz, status: /api/status)", flush=True)
     if schedule_at:
@@ -749,14 +785,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_schedule)
 
     # web dashboard / container service
-    p = sub.add_parser("serve", help="Run the read-only HTTP dashboard (and optional daily scheduler)")
+    p = sub.add_parser("serve", help="Run the read-only HTTP dashboard and the continuous paper loop")
     p.add_argument("--host", default=None, help="Bind host (default: DESK_BIND_HOST or 127.0.0.1)")
     p.add_argument("--port", type=int, default=None, help="Bind port (default: PORT or 8000)")
     p.add_argument("--schedule-at", default=None, help="UTC HH:MM for daily pipeline in a background thread")
     p.add_argument("--run-now", action="store_true", help="Run the daily pipeline once when serve starts")
-    p.add_argument("--include-ml", action="store_true", help="Include optional ML candidates in scheduled runs")
+    p.add_argument("--include-ml", action="store_true", help="Include optional ML candidates")
     p.add_argument("--skip-fetch", action="store_true")
     p.add_argument("--skip-paper", action="store_true")
+    p.add_argument("--paper-interval", type=float, default=300.0, help="Seconds between paper cycles (default 300)")
+    p.add_argument("--paper-refresh-days", type=int, default=3, help="Recent candle/funding days fetched before each paper cycle (default 3)")
     p.set_defaults(func=_cmd_serve)
 
     return parser

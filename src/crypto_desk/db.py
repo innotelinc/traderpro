@@ -545,12 +545,35 @@ class Database:
     def upsert_rows(self, table: str, columns: list[str], rows: list[dict[str, Any]]) -> int:
         return self._bulk_insert(table, columns, rows, verb="INSERT OR REPLACE")
 
-    def insert_rows(self, table: str, columns: list[str], rows: list[dict[str, Any]]) -> int:
-        """Append-only insert. Use for experiments and audit rows."""
+    def insert_rows(
+        self,
+        table: str,
+        columns: list[str],
+        rows: list[dict[str, Any]],
+        *,
+        replace_on_conflict: tuple[str, ...] | None = None,
+    ) -> int:
+        """Insert rows. If replace_on_conflict names key columns, matching rows are
+        overwritten instead of raising a primary-key conflict (INSERT OR REPLACE)."""
+        if replace_on_conflict:
+            return self._bulk_insert(table, columns, rows, verb="INSERT OR REPLACE")
         return self._bulk_insert(table, columns, rows, verb="INSERT")
 
-    def insert_ignore_rows(self, table: str, columns: list[str], rows: list[dict[str, Any]]) -> int:
-        """Insert rows, keeping any existing row with the same primary key unchanged."""
+    def insert_ignore_rows(
+        self,
+        table: str,
+        columns: list[str],
+        rows: list[dict[str, Any]],
+        *,
+        replace_on_conflict: tuple[str, ...] | None = None,
+    ) -> int:
+        """Insert rows. By default existing primary-key rows are kept unchanged.
+
+        When replace_on_conflict names one or more key columns, rows that match an
+        existing primary key are overwritten with the new values (INSERT OR REPLACE).
+        """
+        if replace_on_conflict:
+            return self._bulk_insert(table, columns, rows, verb="INSERT OR REPLACE")
         return self._bulk_insert(table, columns, rows, verb="INSERT OR IGNORE")
 
     def upsert_df(self, table: str, df: pd.DataFrame, columns: list[str]) -> int:

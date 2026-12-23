@@ -12,13 +12,14 @@ from .data.market import fetch_market_snapshot
 from .db import Database
 from .news.service import ingest_news
 from .notify.telegram import TelegramNotifier, format_report_notification
-from .notify.telegram import TelegramNotifierFast
 from .paper.trader import PaperTrader
+from .paper.trader import load_positions
 from .reports.daily import generate_daily_report
 from .research import run_research
 from .risk.policy import RiskPolicy
 from .utils import iso_utc, utc_now_ms
 from .strategies.registry import list_strategies
+from .notify.telegram import TelegramNotifierFast
 
 
 def run_paper_loop(
@@ -36,10 +37,10 @@ def run_paper_loop(
 ) -> None:
     """Continuous paper-trading loop against public quotes.
 
-    The loop ignores WAL-writer and scheduler locks and runs on its own timing.
-    It fetches a short fresh window of public candles, refreshes signals, and runs
-    one paper step per cycle with realistic simulated fills. It keeps running even
-    if a single cycle fails.
+    The loop runs on its own timing and does not contend with the dashboard or a daily
+    scheduler. Each cycle fetches a short fresh window of public candles, refreshes
+    strategy signals, and takes one paper step with realistic simulated fills. It keeps
+    running even if a single cycle fails.
     """
     log = progress or (lambda _m: None)
     policy = RiskPolicy()
@@ -83,6 +84,79 @@ def run_paper_loop(
                 time.sleep(max(1.0, float(interval)))
     except KeyboardInterrupt:
         log("paper loop stopped by user")
+
+
+def run_paper_once(
+    settings,
+    db,
+    *,
+    symbols: tuple[str, ...] | None = None,
+    refresh_days: int = 3,
+    notifier=None,
+    progress=None,
+) -> dict[str, Any]:
+    """Run one paper step against public quotes after a short fresh fetch.
+
+    This is the startup path for a single paper cycle. It fetches a short fresh window
+    of public candles first, then takes one paper step.
+    """
+    if notifier is None:
+        notifier = TelegramNotifierFast(db)
+    symbols_tuple = tuple(symbols or settings.symbols)
+    positions = set(symbols_tuple)
+    try:
+        _ = fetch_market_snapshot(
+            settings, db, symbols=positions or symbols_tuple,
+            days=refresh_days, funding_days=refresh_days, include_tickers=False,
+            include_funding=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if progress is not None:
+            progress(f"paper startup refresh warning: {type(exc).__name__}: {exc}")
+        else:
+            raise RuntimeError(f"paper startup refresh failed: {exc}") from exc
+    trader = PaperTrader(settings, db, policy=RiskPolicy(), notifier=notifier)
+    try:
+        summary = trader.step(symbols=symbols_tuple)
+        if progress is not None:
+            progress(
+                f"paper startup: status={summary['status']} equity={summary.get('equity')} "
+                f"fills={len(summary.get('fills', []))} halted={summary.get('halted')}"
+            )
+        return summary
+    finally:
+        trader.close()
+
+
+def refresh_and_report(
+    settings,
+    db,
+    *,
+    symbols: tuple[str, ...] | None = None,
+    refresh_days: int = 3,
+) -> dict[str, Any]:
+    """Refresh a short public data window, then build the latest daily report from stored data.
+
+    Held symbols are included in the refresh so the latest signals are available for the
+    report and for any subsequent paper step.
+    """
+    symbols_set: set[str] = set(symbols or settings.symbols)
+    try:
+        owned_positions = load_positions(db, settings.paper_account_id)
+    except Exception:  # noqa: BLE001 - a missing paper account is not fatal here
+        owned_positions = {}
+    symbols_set.update(owned_positions.keys())
+    symbols_tuple = tuple(dict.fromkeys(symbols_set))
+    try:
+        _ = fetch_market_snapshot(
+            settings, db, symbols=symbols_tuple,
+            days=refresh_days, funding_days=refresh_days, include_tickers=False,
+            include_funding=True,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    report = generate_daily_report(settings, db, policy=RiskPolicy())
+    return report
 
 
 def next_run_utc_ms(now_ms: int, at_utc: str = "06:00") -> int:

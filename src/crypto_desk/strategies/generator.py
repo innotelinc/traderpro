@@ -134,7 +134,9 @@ def generate_and_register(
         ],
     )
     rows = [strategy_row(spec, generation_run_id=experiment_id, created_at=created) for spec in specs]
-    db.insert_ignore_rows("strategies", STRATEGY_COLUMNS, rows)
+    db.insert_rows(
+        "strategies", STRATEGY_COLUMNS, rows, replace_on_conflict=("strategy_id",)
+    )
     return {
         "experiment_id": experiment_id,
         "n_candidates": len(specs),
