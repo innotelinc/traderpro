@@ -79,7 +79,7 @@ def _cmd_init(args, settings: Settings, db: Database) -> int:
     print(f"Database ready: {settings.db_path}")
     print(f"Reports directory: {settings.report_dir}")
     print(f"Paper account: {account['account_id']} (starting cash {_fmt(account['starting_cash'], 2)} USDT)")
-    print("Mode: public data and paper trading only. No API keys, no real orders.")
+    print("Mode: public market data and paper trading by default. No API keys are needed for public data; live broker routing needs env gates and an armed session.")
     return 0
 
 
@@ -602,8 +602,34 @@ def _cmd_serve(args, settings: Settings, db: Database) -> int:
     threading.Thread(target=_paper_loop, name="desk-paper-loop", daemon=True).start()
     print(f"Continuous paper loop started (interval={paper_interval}s, refresh={paper_refresh_days}d)", flush=True)
 
-    server = create_server(settings, host=host, port=port, db=db)
-    print(f"Read-only dashboard: http://{host}:{port}/ (health: /healthz, status: /api/status)", flush=True)
+    providers = None
+    stop_automation = threading.Event()
+    if not bool(getattr(args, "no_automation", False)):
+        from .terminal.automation import automation_loop, ensure_default_rules
+        from .terminal.providers import PublicProviders
+
+        providers = PublicProviders()
+        try:
+            seeded = ensure_default_rules(db)
+            if seeded:
+                print(f"Seeded {seeded} automation rules (scans, alerts, reports, capped paper ticket orders; no live orders)", flush=True)
+        except Exception as exc:  # noqa: BLE001 - keep the dashboard available if seeding fails
+            print(f"automation seed warning: {type(exc).__name__}: {exc}", flush=True)
+        threading.Thread(
+            target=automation_loop,
+            args=(settings, db, providers),
+            kwargs={
+                "stop_event": stop_automation,
+                "poll_seconds": max(5.0, min(30.0, paper_interval)),
+                "log": lambda message: print(message, flush=True),
+            },
+            name="desk-automation",
+            daemon=True,
+        ).start()
+        print("Automation loop started (scheduled scans, alerts, and capped simulated paper ticket orders; no live orders).", flush=True)
+
+    server = create_server(settings, host=host, port=port, db=db, providers=providers)
+    print(f"TraderPro Terminal: http://{host}:{port}/ (health: /healthz, status: /api/status, classic: /classic)", flush=True)
     if schedule_at:
         print(f"Daily pipeline scheduler active at {schedule_at} UTC (run_now={bool(args.run_now)})", flush=True)
     try:
@@ -611,6 +637,7 @@ def _cmd_serve(args, settings: Settings, db: Database) -> int:
     except KeyboardInterrupt:
         print("Dashboard stopped by user.")
     finally:
+        stop_automation.set()
         server.server_close()
     return 0
 
@@ -618,7 +645,7 @@ def _cmd_serve(args, settings: Settings, db: Database) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="desk",
-        description="Public-data crypto research desk. Paper trading only; never places real orders.",
+        description="Public-data multi-asset research and trading terminal. Paper trading by default; live routing is locked unless explicitly enabled.",
     )
     parser.add_argument("--data-dir", default=None, help="Directory for DuckDB data (default: ./data or DESK_DATA_DIR)")
     parser.add_argument("--report-dir", default=None, help="Directory for reports (default: ./reports or DESK_REPORT_DIR)")
@@ -770,7 +797,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_schedule)
 
     # web dashboard / container service
-    p = sub.add_parser("serve", help="Run the read-only HTTP dashboard and the continuous paper loop")
+    p = sub.add_parser("serve", help="Run the TraderPro Terminal, continuous paper loop, and automation loop")
     p.add_argument("--host", default=None, help="Bind host (default: DESK_BIND_HOST or 127.0.0.1)")
     p.add_argument("--port", type=int, default=None, help="Bind port (default: PORT or 8000)")
     p.add_argument("--schedule-at", default=None, help="UTC HH:MM for daily pipeline in a background thread")
@@ -780,6 +807,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-paper", action="store_true")
     p.add_argument("--paper-interval", type=float, default=300.0, help="Seconds between paper cycles (default 300)")
     p.add_argument("--paper-refresh-days", type=int, default=3, help="Recent candle/funding days fetched before each paper cycle (default 3)")
+    p.add_argument("--no-automation", action="store_true", help="Do not start the terminal automation loop (default: enabled)")
     p.set_defaults(func=_cmd_serve)
 
     return parser

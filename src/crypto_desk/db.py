@@ -379,6 +379,154 @@ CREATE TABLE IF NOT EXISTS ml_models (
     code_version VARCHAR,
     created_at BIGINT
 );
+
+CREATE TABLE IF NOT EXISTS terminal_scans (
+    scan_id VARCHAR PRIMARY KEY,
+    ts BIGINT,
+    asset_class VARCHAR,
+    timeframe VARCHAR,
+    universe_json VARCHAR,
+    filters_json VARCHAR,
+    status VARCHAR,
+    n_scanned INTEGER,
+    n_candidates INTEGER,
+    error VARCHAR,
+    errors_json VARCHAR,
+    duration_ms INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS sniper_candidates (
+    scan_id VARCHAR,
+    ts BIGINT,
+    symbol VARCHAR,
+    asset_class VARCHAR,
+    name VARCHAR,
+    timeframe VARCHAR,
+    price DOUBLE,
+    change_pct DOUBLE,
+    score DOUBLE,
+    grade VARCHAR,
+    bias VARCHAR,
+    setup VARCHAR,
+    entry DOUBLE,
+    stop DOUBLE,
+    target DOUBLE,
+    reward_risk DOUBLE,
+    atr DOUBLE,
+    atr_pct DOUBLE,
+    rsi DOUBLE,
+    volume_ratio DOUBLE,
+    quote_volume DOUBLE,
+    spread_bps DOUBLE,
+    trend VARCHAR,
+    sma20 DOUBLE,
+    sma50 DOUBLE,
+    position_size DOUBLE,
+    position_notional DOUBLE,
+    risk_amount DOUBLE,
+    reasons_json VARCHAR,
+    reject_reasons_json VARCHAR,
+    eligible BOOLEAN,
+    extra_json VARCHAR,
+    PRIMARY KEY (scan_id, symbol, asset_class, timeframe)
+);
+
+CREATE TABLE IF NOT EXISTS automation_rules (
+    rule_id VARCHAR PRIMARY KEY,
+    name VARCHAR,
+    kind VARCHAR,
+    asset_class VARCHAR,
+    symbols_json VARCHAR,
+    timeframe VARCHAR,
+    conditions_json VARCHAR,
+    actions_json VARCHAR,
+    interval_seconds INTEGER,
+    enabled BOOLEAN,
+    created_at BIGINT,
+    updated_at BIGINT,
+    last_run_at BIGINT,
+    next_run_at BIGINT,
+    last_status VARCHAR,
+    last_summary VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS automation_runs (
+    run_id VARCHAR PRIMARY KEY,
+    rule_id VARCHAR,
+    started_at BIGINT,
+    finished_at BIGINT,
+    status VARCHAR,
+    summary VARCHAR,
+    details_json VARCHAR,
+    trigger VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS watchlist (
+    symbol VARCHAR,
+    asset_class VARCHAR,
+    name VARCHAR,
+    added_at BIGINT,
+    PRIMARY KEY (symbol, asset_class)
+);
+
+CREATE TABLE IF NOT EXISTS ticket_accounts (
+    account_id VARCHAR PRIMARY KEY,
+    created_at BIGINT,
+    updated_at BIGINT,
+    starting_cash DOUBLE,
+    cash DOUBLE
+);
+
+CREATE TABLE IF NOT EXISTS ticket_positions (
+    account_id VARCHAR,
+    symbol VARCHAR,
+    asset_class VARCHAR,
+    quantity DOUBLE,
+    avg_entry_price DOUBLE,
+    updated_at BIGINT,
+    PRIMARY KEY (account_id, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS ticket_orders (
+    order_id VARCHAR PRIMARY KEY,
+    account_id VARCHAR,
+    ts BIGINT,
+    symbol VARCHAR,
+    asset_class VARCHAR,
+    side VARCHAR,
+    order_type VARCHAR,
+    quantity DOUBLE,
+    limit_price DOUBLE,
+    status VARCHAR,
+    fill_price DOUBLE,
+    fee DOUBLE,
+    slippage_cost DOUBLE,
+    notional DOUBLE,
+    realized_pnl DOUBLE,
+    mode VARCHAR,
+    broker VARCHAR,
+    broker_order_id VARCHAR,
+    error VARCHAR,
+    meta_json VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS execution_audit (
+    audit_id VARCHAR PRIMARY KEY,
+    ts BIGINT,
+    mode VARCHAR,
+    broker VARCHAR,
+    symbol VARCHAR,
+    asset_class VARCHAR,
+    side VARCHAR,
+    order_type VARCHAR,
+    quantity DOUBLE,
+    limit_price DOUBLE,
+    status VARCHAR,
+    broker_order_id VARCHAR,
+    request_json VARCHAR,
+    response_json VARCHAR,
+    error VARCHAR
+);
 """
 
 CANDLE_COLUMNS = [
@@ -539,7 +687,10 @@ class Database:
             try:
                 con.execute(f"{verb} INTO {table} ({col_sql}) SELECT {col_sql} FROM _batch_df")
             finally:
-                con.unregister("_batch_df")
+                try:
+                    con.unregister("_batch_df")
+                except Exception:  # noqa: BLE001 - an aborted transaction must not hide the SQL error
+                    pass
         return len(frame)
 
     def upsert_rows(self, table: str, columns: list[str], rows: list[dict[str, Any]]) -> int:

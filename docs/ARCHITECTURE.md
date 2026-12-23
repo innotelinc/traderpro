@@ -4,9 +4,12 @@ This desk is a local, public-data-only research system for crypto spot markets. 
 public exchange candles, public funding history, and public news feeds into recorded
 experiments, out-of-sample validations, simulated paper trades, and a daily Markdown report.
 
-**Hard safety boundary:** it never reads exchange API keys, never calls account or order
-endpoints, never places real orders, and never presents simulated or in-sample results as real
-performance. Only `src/crypto_desk/safety.py` imports `ccxt`.
+**Hard safety boundary:** the research and paper paths never read exchange API keys, never call
+account or order endpoints, never place real orders, and never present simulated or in-sample
+results as real performance. Only `src/crypto_desk/safety.py` imports `ccxt`. The optional
+TraderPro Terminal live gateway is a separate, explicitly gated Alpaca REST path (section 11):
+it is locked unless server env gates and an armed browser session allow it, and automation rules
+cannot call it. It was tested with mocked HTTP only, not against a funded account.
 
 ## 1. System map
 
@@ -36,7 +39,7 @@ performance. Only `src/crypto_desk/safety.py` imports `ccxt`.
                                       |
               notify/ (Telegram or dry-run outbox)  reports/ (daily Markdown)
                                       |
-              pipeline.py + cli.py (`desk`) + web.py (read-only dashboard)
+        pipeline.py + cli.py (`desk`) + web.py (terminal at /, classic desk at /classic)
 ```
 
 Module layout:
@@ -58,7 +61,8 @@ Module layout:
 | `src/crypto_desk/notify/` | Telegram notifier with local dry-run outbox. |
 | `src/crypto_desk/reports/` | Daily report generator. |
 | `src/crypto_desk/pipeline.py` | Daily orchestration and UTC scheduler helpers. |
-| `src/crypto_desk/web.py` | Read-only stdlib HTTP dashboard (`/`, `/api/status`, `/report`, `/healthz`) for containers. |
+| `src/crypto_desk/web.py` | Stdlib HTTP server: TraderPro Terminal at `/`, legacy dashboard at `/classic`, `/api/status`, `/report`, `/healthz`, and `/api/terminal/*` JSON routes with token/loopback write gates. |
+| `src/crypto_desk/terminal/` | Terminal backend: `universe.py`, `indicators.py`, `providers.py`, `options.py`, `features.py`, `sniper.py`, `automation.py`, `ticket.py`, `live.py`, `api.py`, and static UI (`static/index.html`, `app.css`, JS modules). |
 | `src/crypto_desk/cli.py` | `desk` command line interface (including `serve`). |
 
 ## 2. Component by component
@@ -272,6 +276,106 @@ Module layout:
   (empty sections, populated sections, cutoff hiding future rows, pipeline order, error
   capture, dry-run notification, CLI commands).
 
+### Component 11 - TraderPro Terminal (multi-asset UI, Sniper, automation, paper ticket, gated live)
+
+- Static UI (`terminal/static/`): one dark single-page app served at `/`, `/terminal`, and `/app`.
+  Modular scripts (`terminal-base.js`, `terminal-charts.js`, `terminal-market.js`,
+  `terminal-desk.js`, `terminal-automation.js`, `terminal-portfolio.js`, `terminal-risk.js`,
+  `terminal-ops.js`, `app.js`) share `window.TP`; CSP allows same-origin scripts and styles only.
+  Views: Overview, Sniper, Markets, Options, Automation, Portfolio, Risk, Research, Connections.
+  The legacy dashboard stays at `/classic`.
+- Public data (`terminal/providers.py`): OKX public REST for crypto spot quotes, closed candles,
+  crypto option instruments/tickers/summary and index price; Yahoo Finance chart for US
+  stock/ETF candles, quote fallback, and (with a cookie/crumb session) an option-chain fallback;
+  MarketData.app free public endpoints for stock/ETF quotes, option expirations, and chains.
+  When MarketData.app rejects a stock option symbol (HTTP 401 on the free tier for several
+  tickers), the chain uses Yahoo Finance; Yahoo has no greeks, so skew falls back to OTM
+  implied volatility, and IVs on contracts without a valid bid/ask are ignored (Yahoo often
+  returns zero bids and placeholder IVs outside US market hours). Responses are cached briefly
+  (15 s quotes, 180 s charts, 90 s options) and feed errors are shown. No keys are read or stored.
+- Sniper (`terminal/sniper.py`, `indicators.py`): causal SMA20/SMA50, Wilder RSI(14), simple ATR,
+  volume ratio, and prior 20-bar structure. Scores trend, momentum, volume, structure, spread,
+  and volatility (0-100; A+ >=85, A >=75, B >=65, C >=55). Stops and targets use 1.5/3.0 ATR
+  (R/R 2.0); size uses risk % of plan equity capped at 25% notional. Option underlyings add a
+  descriptive overlay (Long Call, Long Put, Bull Call Spread, Bear Put Spread) from ATM IV and
+  chain metrics; plan levels stay underlying-price levels. Scans and candidates persist in
+  `terminal_scans` and `sniper_candidates`; public data only, no orders.
+- Options (`terminal/options.py`): stock chain arrays from MarketData.app (Yahoo Finance
+  fallback without greeks) and the OKX crypto chain joined by `instId` using OKX `stk` for
+  strike and `markVol` for IV. Summaries include the selected expiry, a list of available
+  expirations (epoch ms, up to 24), ATM IV, 25-delta skew (or OTM 2-8% skew when delta is
+  unavailable), PCR (open interest when present, else volume), max pain, expected move,
+  near-the-money contracts with available greeks (each with its expiration), and descriptive
+  tags. `GET /api/terminal/options?underlying=...&expiration=YYYY-MM-DD` selects an expiry; the
+  Options view has an expiry picker filled from the `expirations` list. Crypto selects the OKX
+  expiry whose UTC date matches, else the nearest active expiry; malformed dates return HTTP 400.
+  Crypto option open interest is not in the public summary feed, so crypto PCR uses volume.
+- Automation (`terminal/automation.py`): rules live in `automation_rules`; runs are appended to
+  `automation_runs`. Kinds: `sniper_scan`, `options_scan`, `paper_cycle`, `daily_report`.
+  Defaults seeded when the table is empty: enabled "Sniper scan - all markets" (300 s, Telegram
+  alert on grade >= A when notify is enabled), enabled "Sniper paper execution" (900 s, action
+  `paper_ticket` with caps: min grade A, max $250 all-in per order, 1 order/run, 2 orders/day,
+  LONG spot crypto/stocks/ETFs only), plus three disabled rules (options review, paper cycle,
+  report refresh). If an existing database has the original four default rule names and no
+  `paper_ticket` rule, startup adds "Sniper paper execution" once without resetting other rules.
+  The `paper_ticket` action is allowed only on `sniper_scan` rules. `_clean_paper_caps` is the
+  single owner of defaults and clamps: `paper_min_grade` (A+/A/B/C),
+  `paper_max_orders_per_run` (1-5), `paper_max_order_notional` (10-10,000 USD, all-in notional
+  plus fee), and `paper_max_orders_per_day` (1-20 per rule). A server ceiling applies across all
+  rules: 20 automation orders and $5,000 all-in debit per UTC day (`GLOBAL_PAPER_MAX_ORDERS_PER_DAY`,
+  `GLOBAL_PAPER_MAX_DEBIT_PER_DAY`). Each run sorts eligible LONG candidates by score, skips
+  option ideas, shorts, low grades, and candidates over a cap, then under `_TICKET_LOCK`
+  re-checks the per-rule and server daily caps and sizes the order so notional plus fee fits the
+  lower of the per-order cap and remaining daily debit. `ticket.automation_orders_since` counts
+  automation-origin rows and all-in debit from `ticket_orders.meta_json` (per rule or global).
+  Automated orders require a valid bid/ask spread and a fresh quote (`quote_freshness`: crypto
+  max age 120 s, US stocks/ETFs 1800 s) so stale or closed-market quotes are skipped. Orders
+  are submitted through `ticket.submit_ticket_order` with
+  `origin={type: automation, rule_id, rule_name}`, `max_all_in`, and the spread/freshness
+  policy; the ticket's own cash, minimum notional, and 25% equity checks still apply, and the
+  ticket re-checks the cap at preview time inside its ledger lock. Order failures are recorded
+  as skipped with a reason. The loop runs inside `desk serve` every 10 s, picks due rules, and
+  skips a rule already running. Rules can scan, review options, run paper cycles, refresh
+  reports, place simulated ticket orders, and notify; they cannot submit live orders.
+  `--no-automation` disables the loop.
+- Sim order ticket (`terminal/ticket.py`): separate `sim-ticket` account ($100k). Market orders
+  fill at ask (buy) or bid (sell) with configured costs (crypto: desk cost config; stocks/ETFs:
+  0 bps fee, 2 bps slippage, square-root impact 5 bps coefficient capped at 30 bps). Marketable
+  limits fill at top of book capped by the limit; resting limits are recorded `open` and do not
+  auto-fill. Checks: cash, 25% max notional, $5 minimum notional, no oversell/no shorting, and
+  public price. Buy fees are added to position cost basis so realized PnL and cash reconcile on a
+  round trip. `submit_ticket_order(...)` wraps preview, checks, fill, and ledger writes in one
+  module lock (`_LEDGER_LOCK`) so manual and automated orders cannot race cash or positions. It
+  accepts `origin=...` (stored in `meta_json`), `max_all_in`, `require_spread`, and
+  `max_quote_age_seconds`; preview adds `automation_cap`, `spread_data`, and `quote_freshness`
+  checks. `automation_orders_since` owns counting automation-origin orders and debit for daily
+  caps. Ledger tables: `ticket_accounts`, `ticket_positions`, `ticket_orders`.
+- Live gateway (`terminal/live.py`): optional Alpaca Trading API v2 with limit-only orders.
+  Required gates: `ALPACA_API_KEY` + `ALPACA_API_SECRET`, `DESK_LIVE_TRADING` equal to
+  `I_UNDERSTAND_REAL_ORDERS`, `ALPACA_ENV` in `paper|live`, and an in-memory armed session
+  (`ARM LIVE TRADING`, 900 s TTL, reset on restart). Stock/ETF, OCC option, and crypto symbols
+  are validated, and a server-side notional cap applies per order (`DESK_LIVE_MAX_NOTIONAL`,
+  default 5000 USD, options use a 100x multiplier). Every armed attempt is written to
+  `execution_audit`, including validation rejections and broker failures. No endpoint returns
+  credentials. The adapter is tested with mocked transport only and is not verified against a
+  funded account. Automation modules never import this module.
+- Write protection (`web.py`): `/api/terminal/*` writes need `X-Desk-Token` matching
+  `DESK_ADMIN_TOKEN`, or (when no token is set) a direct loopback request without forwarding
+  headers. `/api/terminal/ticket/preview` is allowed without write access. Reads are rate-limited
+  to 300/min per IP and writes to 60/min; JSON bodies are capped at 64 KB. `mode` stays
+  `research_and_paper_only` for compatibility while safety text describes the gated live path.
+- Feature map (`terminal/features.py`): 14 entries covering the requested repositories; feature
+  adaptations only, no third-party code copied. `innotelinc/cashflow` returned 404 without
+  access; the adapted feature is the two-book paper cashflow ledger.
+- Verify: `uv run pytest tests/test_terminal.py tests/test_terminal_web.py` (offline: indicators,
+  Sniper scan persistence including the all-markets scope, OKX `stk` chain parsing and expiry
+  selection, stock and Yahoo chain analytics plus Yahoo fallback, automation lifecycle, capped
+  paper ticket execution with per-run, per-rule, and server caps plus origin counts, stale and
+  unquoted stock skip checks, default-rule upgrade seeding, ticket fill/rest/oversell checks,
+  live gates and audit with fake transport, web auth gates, valid-JSON check, options expiry API
+  validation, static assets). A live probe used OKX, Yahoo Finance, and MarketData.app public
+  endpoints.
+
 ## 3. Data model (DuckDB)
 
 | Area | Tables |
@@ -282,6 +386,7 @@ Module layout:
 | Risk | `risk_decisions`, `risk_events` |
 | Paper trading | `paper_accounts`, `paper_positions`, `paper_orders`, `paper_fills`, `paper_trades`, `paper_equity` |
 | Outputs | `notifications`, `report_runs` |
+| Terminal | `terminal_scans`, `sniper_candidates`, `automation_rules`, `automation_runs`, `watchlist`, `ticket_accounts`, `ticket_positions`, `ticket_orders`, `execution_audit` |
 
 `experiments.kind` distinguishes `generation`, `train_selection`, `validation_holdout`,
 `research_run`, `backtest` (exploratory in-sample), and `paper`. Experiments are append-only:
@@ -319,7 +424,7 @@ uv run desk data verify
 uv run desk news fetch
 uv run desk anomalies detect
 uv run desk daily                               # full pipeline (add --include-ml for ML comparison)
-uv run desk serve --port 8000                    # read-only dashboard at http://127.0.0.1:8000
+uv run desk serve --port 8000                    # terminal at http://127.0.0.1:8000/ (classic at /classic)
 uv run desk status
 uv run desk report daily
 ```
@@ -337,7 +442,11 @@ Useful inspection queries (via Python or DuckDB CLI) include
 Environment variables: `DESK_DATA_DIR` (default `data`), `DESK_REPORT_DIR` (default `reports`),
 `DESK_EXCHANGE` (`okx`), `DESK_FUNDING_EXCHANGE` (`okx`), `DESK_SYMBOLS`,
 `DESK_TIMEFRAME`, `DESK_HISTORY_DAYS`, `DESK_FUNDING_DAYS`, `TELEGRAM_BOT_TOKEN`,
-`TELEGRAM_CHAT_ID`. Only Telegram uses credentials; no exchange keys are read anywhere.
+`TELEGRAM_CHAT_ID`, `DESK_ADMIN_TOKEN`, `DESK_BIND_HOST`, `PORT`, `DESK_SCHEDULE_AT`,
+`ALPACA_API_KEY`, `ALPACA_API_SECRET`, `ALPACA_ENV`, `DESK_LIVE_TRADING`,
+`DESK_LIVE_MAX_NOTIONAL`. The original research
+and paper paths read no exchange keys. Alpaca credentials are read only by the gated live
+gateway and are never returned by the API or written to DuckDB.
 
 Known limits:
 
@@ -358,5 +467,7 @@ Known limits:
   research evidence, not a fresh out-of-sample test.
 - Backtest and validation results describe historical data with simulated costs. They are not
   predictions or financial advice. No claim of profitability is made.
-- No real orders and no funded accounts: the code has no exchange order methods and the paper
-  broker only writes to DuckDB. Telegram live delivery needs your own credentials.
+- Paper paths have no exchange order methods and the paper broker writes only to DuckDB. The
+  optional live Alpaca gateway is the only real-order path; it is locked by default, limit-only,
+  cannot be triggered by automation, and was tested with mocked HTTP only. Telegram live delivery
+  needs your own credentials.

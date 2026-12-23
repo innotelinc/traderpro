@@ -60,6 +60,7 @@ class Settings:
     max_quote_age_seconds: float = 120.0
     max_bar_age_seconds: float = 5400.0
     min_trade_notional: float = 5.0
+    admin_token: str = ""  # DESK_ADMIN_TOKEN gates terminal write endpoints; never stored in DuckDB
 
     @property
     def db_path(self) -> Path:
@@ -94,4 +95,5 @@ class Settings:
             timeframe=os.environ.get("DESK_TIMEFRAME", base.timeframe),
             history_days=int(os.environ.get("DESK_HISTORY_DAYS", str(base.history_days))),
             funding_days=int(os.environ.get("DESK_FUNDING_DAYS", str(base.funding_days))),
+            admin_token=os.environ.get("DESK_ADMIN_TOKEN", base.admin_token).strip(),
         )

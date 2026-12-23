@@ -1,19 +1,70 @@
-"""Read-only HTTP dashboard and JSON status endpoint for deployment health checks."""
+"""TraderPro Terminal HTTP server.
+
+Serves the interactive terminal at `/`, the legacy server-rendered dashboard at `/classic`,
+JSON status at `/api/status`, the latest Markdown report at `/report`, and the terminal JSON
+API under `/api/terminal/*`. Writes need either the admin token (DESK_ADMIN_TOKEN) or a direct
+loopback request with no proxy forwarding headers.
+"""
 
 from __future__ import annotations
 
 import html
 import json
+import math
+import re
+import threading
+import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .config import Settings
 from .db import Database
 from .strategies.specs import strategy_family
+from .terminal.api import ApiError, TerminalAPI
+from .terminal.providers import PublicDataError, PublicProviders
 from .utils import iso_utc, utc_now_ms
+
+
+def _json_safe(value: Any) -> Any:
+    """Replace NaN/Infinity and numpy scalars so every API response is valid JSON."""
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(v) for v in value]
+    item = getattr(value, "item", None)
+    if callable(item) and type(value).__module__.startswith("numpy"):
+        return _json_safe(item())
+    return value
+
+STATIC_DIR = Path(__file__).with_name("terminal") / "static"
+_STATIC_CACHE: dict[str, tuple[float, bytes]] = {}
+_CSP = (
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; "
+    "base-uri 'none'; form-action 'self'"
+)
+_TERMINAL_API_PREFIX = "/api/terminal/"
+
+
+def _read_static(name: str) -> bytes:
+    base = STATIC_DIR.resolve()
+    path = (STATIC_DIR / name).resolve()
+    if not path.is_relative_to(base) or not path.is_file():
+        raise FileNotFoundError(name)
+    mtime = path.stat().st_mtime
+    hit = _STATIC_CACHE.get(name)
+    if hit is not None and hit[0] == mtime:
+        return hit[1]
+    data = path.read_bytes()
+    _STATIC_CACHE[name] = (mtime, data)
+    return data
 
 
 def _iso(ts_ms: Any) -> str | None:
@@ -143,7 +194,7 @@ def build_status(settings: Settings, db: Database) -> dict[str, Any]:
     return {
         "service": "traderpro",
         "mode": "research_and_paper_only",
-        "safety": "Public data and simulated paper trading only. No real orders. No funded accounts.",
+        "safety": "Public market data. Paper trading is the default. Live broker routing stays locked unless server env gates and an armed session allow it.",
         "generated_at": _iso(utc_now_ms()),
         "exchange": settings.exchange,
         "timeframe": settings.timeframe,
@@ -160,6 +211,7 @@ def build_status(settings: Settings, db: Database) -> dict[str, Any]:
         "paper": paper,
         "latest_paper_cycle": _latest_paper_cycle(db),
         "latest_report": latest_report,
+        "terminal": {"ui": "/", "classic": "/classic", "api": "/api/terminal/summary", "live_trading_default": "locked"},
     }
 
 
@@ -280,6 +332,7 @@ def _fmt_num(value: Any, digits: int = 2) -> str:
 
 
 def render_dashboard(status: dict[str, Any], report_markdown: str | None) -> str:
+    """Legacy server-rendered dashboard kept at /classic."""
     esc = html.escape
     rows = []
     for v in status.get("validations", {}).get("latest", []):
@@ -310,7 +363,7 @@ def render_dashboard(status: dict[str, Any], report_markdown: str | None) -> str
             f"status <strong>{'HALTED' if paper.get('halted') else 'active'}</strong>, "
             f"equity <strong>${esc(_fmt_num(paper.get('equity') or paper.get('last_equity')))}</strong>, "
             f"cash ${esc(_fmt_num(paper.get('cash')))}, exposure {esc(_fmt_pct(paper.get('exposure')))}. "
-            "Simulated only.</p>"
+            "Simulated strategy account.</p>"
         )
     else:
         paper_html = "<p>No paper account has been started yet.</p>"
@@ -328,7 +381,7 @@ def render_dashboard(status: dict[str, Any], report_markdown: str | None) -> str
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TraderPro research desk</title>
+<title>TraderPro research desk (classic)</title>
 <style>
 body {{ font-family: system-ui, -apple-system, Segoe UI, sans-serif; margin: 2rem auto; max-width: 1100px; padding: 0 1rem; color: #17212b; background: #f6f8fa; }}
 h1 {{ margin-bottom: .25rem; }}
@@ -344,6 +397,7 @@ code {{ font-size: .85em; }}
 <body>
 <h1>TraderPro crypto research desk</h1>
 <p class="muted">{esc(str(status.get('safety', '')))}</p>
+<p><a href="/">Open the TraderPro Terminal</a> · classic view</p>
 <div class="card">
 <h2>Status</h2>
 <p>Exchange <strong>{esc(str(status.get('exchange')))}</strong> · timeframe {esc(str(status.get('timeframe')))} · symbols {esc(', '.join(status.get('symbols') or []))}</p>
@@ -366,10 +420,42 @@ validations: {int((status.get('validations') or {}).get('total') or 0):,}
 
 
 class DashboardApp:
-    def __init__(self, settings: Settings, db: Database | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database | None = None,
+        *,
+        providers: Any = None,
+        api: TerminalAPI | None = None,
+        admin_token: str | None = None,
+        arm_state: Any = None,
+        gateway: Any = None,
+        notifier_factory: Any = None,
+    ) -> None:
         self.settings = settings
         self._owns_db = db is None
         self.db = db or Database(settings.db_path)
+        self.providers = providers if providers is not None else PublicProviders()
+        self.api = api if api is not None else TerminalAPI(
+            settings, self.db, providers=self.providers, admin_token=admin_token,
+            arm_state=arm_state, gateway=gateway, notifier_factory=notifier_factory,
+        )
+        self._rate: dict[tuple[str, str], list[float]] = {}
+        self._rate_lock = threading.Lock()
+
+    def allow(self, bucket: str, ip: str, limit: int, window: float = 60.0) -> bool:
+        now = time.monotonic()
+        key = (bucket, ip)
+        with self._rate_lock:
+            stamps = [t for t in self._rate.get(key, []) if now - t < window]
+            if len(stamps) >= limit:
+                self._rate[key] = stamps
+                return False
+            stamps.append(now)
+            self._rate[key] = stamps
+            if len(self._rate) > 4000:
+                self._rate = {k: v for k, v in self._rate.items() if any(now - t < window for t in v)}
+            return True
 
     def close(self) -> None:
         if self._owns_db:
@@ -377,40 +463,91 @@ class DashboardApp:
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "TraderProDashboard/0.1"
+    server_version = "TraderProTerminal/0.2"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if getattr(self.server, "quiet", False):
             return
         super().log_message(fmt, *args)
 
-    def _send(self, code: int, body: bytes, content_type: str, *, head_only: bool = False) -> None:
+    # ------------------------------------------------------------------ responses
+    def _send(
+        self, code: int, body: bytes, content_type: str, *, head_only: bool = False, csp: bool = False
+    ) -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if csp:
+            self.send_header("Content-Security-Policy", _CSP)
         self.end_headers()
         if not head_only:
             self.wfile.write(body)
 
     def _json(self, code: int, payload: Any, *, head_only: bool = False) -> None:
-        body = json.dumps(payload, sort_keys=True).encode("utf-8")
+        body = json.dumps(_json_safe(payload), sort_keys=True, default=str, allow_nan=False).encode("utf-8")
         self._send(code, body, "application/json; charset=utf-8", head_only=head_only)
 
-    def _handle(self, *, head_only: bool) -> None:
-        app: DashboardApp = self.server.app  # type: ignore[attr-defined]
-        path = urlparse(self.path).path.rstrip("/") or "/"
+    def _read_json(self) -> dict[str, Any]:
+        raw_length = self.headers.get("Content-Length")
+        if raw_length in (None, ""):
+            return {}
         try:
+            length = int(raw_length)
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, "invalid Content-Length") from exc
+        if length < 0:
+            raise ApiError(400, "invalid Content-Length")
+        if length > 65_536:
+            raise ApiError(413, "request body too large (limit 64 KB)")
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(400, "invalid JSON body") from exc
+        if not isinstance(data, dict):
+            raise ApiError(400, "JSON body must be an object")
+        return data
+
+    def _write_access(self) -> dict[str, Any]:
+        app: DashboardApp = self.server.app  # type: ignore[attr-defined]
+        header = self.headers.get("X-Desk-Token", "")
+        forwarded = any(
+            self.headers.get(name)
+            for name in ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Real-IP")
+        )
+        return app.api.write_access(header, self.client_address[0], forwarded)
+
+    # ------------------------------------------------------------------ GET
+    def _handle_get(self, *, head_only: bool) -> None:
+        app: DashboardApp = self.server.app  # type: ignore[attr-defined]
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = parse_qs(parsed.query)
+
+        def q1(key: str, default: str | None = None) -> str | None:
+            values = query.get(key)
+            return values[0] if values else default
+
+        try:
+            if path.startswith(_TERMINAL_API_PREFIX):
+                if not app.allow("read", self.client_address[0], 300):
+                    raise ApiError(429, "too many requests; slow down")
             if path == "/healthz":
-                self._json(
-                    200,
-                    {"status": "ok", "service": "traderpro", "time": _iso(utc_now_ms())},
-                    head_only=head_only,
-                )
+                self._json(200, {"status": "ok", "service": "traderpro", "time": _iso(utc_now_ms())}, head_only=head_only)
             elif path == "/api/status":
                 self._json(200, build_status(app.settings, app.db), head_only=head_only)
-            elif path == "/":
+            elif path in {"/", "/terminal", "/app"}:
+                body = _read_static("index.html")
+                self._send(200, body, "text/html; charset=utf-8", head_only=head_only, csp=True)
+            elif path == "/classic":
                 status = build_status(app.settings, app.db)
                 _, report_md = read_latest_report(app.settings, app.db)
                 body = render_dashboard(status, report_md).encode("utf-8")
@@ -422,31 +559,139 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 else:
                     body = report_md.encode("utf-8")
                     self._send(200, body, "text/markdown; charset=utf-8", head_only=head_only)
+            elif re.fullmatch(r"/static/[A-Za-z0-9_.-]+\.(?:css|js)", path):
+                name = path.rsplit("/", 1)[-1]
+                ctype = "text/css; charset=utf-8" if name.endswith(".css") else "application/javascript; charset=utf-8"
+                self._send(200, _read_static(name), ctype, head_only=head_only)
+            elif path == "/api/terminal/summary":
+                self._json(200, app.api.summary(write_access=self._write_access()), head_only=head_only)
+            elif path == "/api/terminal/quotes":
+                self._json(200, app.api.quotes(q1("asset_class", "all") or "all"), head_only=head_only)
+            elif path == "/api/terminal/chart":
+                self._json(
+                    200,
+                    app.api.chart(q1("symbol", "") or "", q1("asset_class", "crypto") or "crypto", q1("timeframe", "1d") or "1d"),
+                    head_only=head_only,
+                )
+            elif path == "/api/terminal/options/underlyings":
+                self._json(200, app.api.options_underlyings(), head_only=head_only)
+            elif path == "/api/terminal/options":
+                self._json(200, app.api.options(q1("underlying", "") or "", q1("expiration")), head_only=head_only)
+            elif path == "/api/terminal/sniper":
+                self._json(200, app.api.latest_sniper(), head_only=head_only)
+            elif path == "/api/terminal/portfolio":
+                self._json(200, app.api.portfolio(), head_only=head_only)
+            elif path == "/api/terminal/automation":
+                self._json(
+                    200,
+                    {**app.api.automation_rules(), "paper_interval_seconds": 300},
+                    head_only=head_only,
+                )
+            elif path == "/api/terminal/watchlist":
+                self._json(200, {"watchlist": app.api.watchlist()}, head_only=head_only)
+            elif path == "/api/terminal/research":
+                self._json(200, app.api.research(), head_only=head_only)
+            elif path == "/api/terminal/connections":
+                self._json(200, app.api.connections(), head_only=head_only)
+            elif path == "/api/terminal/live/status":
+                self._json(200, {"live": app.api._readiness()}, head_only=head_only)
             else:
-                self._json(404, {"error": "not found"}, head_only=head_only)
-        except Exception as exc:  # noqa: BLE001 - dashboard must return a clear error, never crash the server
+                raise ApiError(404, "not found")
+        except ApiError as exc:
+            self._json(exc.status, {"error": exc.message}, head_only=head_only)
+        except FileNotFoundError:
+            self._json(503, {"error": "terminal assets are missing"}, head_only=head_only)
+        except Exception as exc:  # noqa: BLE001 - keep the server up with a clear error
             self._json(500, {"error": f"{type(exc).__name__}: {exc}"}, head_only=head_only)
 
+    # ------------------------------------------------------------------ writes
+    def _handle_write(self, method: str) -> None:
+        app: DashboardApp = self.server.app  # type: ignore[attr-defined]
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        api = app.api
+        try:
+            if not path.startswith(_TERMINAL_API_PREFIX):
+                raise ApiError(405, "read-only endpoint; method not allowed")
+            if not app.allow("write", self.client_address[0], 60):
+                raise ApiError(429, "too many requests; slow down")
+            is_preview = method == "POST" and path == "/api/terminal/ticket/preview"
+            access = self._write_access()
+            if not access["allowed"] and not is_preview:
+                raise ApiError(403, access["reason"] or "writes are locked")
+            body = self._read_json()
+
+            if method == "POST":
+                if path == "/api/terminal/sniper/scan":
+                    result = api.scan_sniper(body)
+                elif path == "/api/terminal/automation/rules":
+                    result = api.create_automation_rule(body)
+                elif re.fullmatch(r"/api/terminal/automation/rules/[^/]+/run", path):
+                    rule_id = path.split("/")[-2]
+                    result = api.run_automation_rule(rule_id, body)
+                elif path == "/api/terminal/ticket/preview":
+                    result = api.ticket_preview(body)
+                elif path == "/api/terminal/ticket/order":
+                    result = api.ticket_order(body)
+                elif path == "/api/terminal/paper/cycle":
+                    result = api.run_paper_cycle()
+                elif path == "/api/terminal/watchlist":
+                    result = api.add_watchlist(body)
+                elif path == "/api/terminal/live/arm":
+                    result = api.arm_live(body)
+                elif path == "/api/terminal/live/disarm":
+                    result = api.disarm_live()
+                elif path == "/api/terminal/live/test":
+                    result = api.live_test()
+                elif path == "/api/terminal/live/order":
+                    result = api.live_order(body)
+                else:
+                    raise ApiError(404, "not found")
+            elif method == "PATCH":
+                match = re.fullmatch(r"/api/terminal/automation/rules/([^/]+)", path)
+                if not match:
+                    raise ApiError(404, "not found")
+                result = api.update_automation_rule(match.group(1), body)
+            elif method == "DELETE":
+                match = re.fullmatch(r"/api/terminal/automation/rules/([^/]+)", path)
+                if match:
+                    result = api.delete_automation_rule(match.group(1))
+                elif path == "/api/terminal/watchlist":
+                    query = parse_qs(parsed.query)
+                    symbol = (query.get("symbol") or [body.get("symbol")])[0]
+                    asset_class = (query.get("asset_class") or [body.get("asset_class")])[0]
+                    result = api.remove_watchlist(str(symbol or ""), str(asset_class or ""))
+                else:
+                    raise ApiError(404, "not found")
+            else:
+                raise ApiError(404, "not found")
+            self._json(200, result)
+        except ApiError as exc:
+            self._json(exc.status, {"error": exc.message})
+        except PublicDataError as exc:
+            self._json(502, {"error": str(exc)})
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
     def do_GET(self) -> None:  # noqa: N802
-        self._handle(head_only=False)
+        self._handle_get(head_only=False)
 
     def do_HEAD(self) -> None:  # noqa: N802
-        self._handle(head_only=True)
-
-    def _not_allowed(self) -> None:
-        self._json(405, {"error": "read-only dashboard; method not allowed"})
+        self._handle_get(head_only=True)
 
     def do_POST(self) -> None:  # noqa: N802
-        self._not_allowed()
+        self._handle_write("POST")
 
     def do_PUT(self) -> None:  # noqa: N802
-        self._not_allowed()
+        self._handle_write("PUT")
 
     def do_PATCH(self) -> None:  # noqa: N802
-        self._not_allowed()
+        self._handle_write("PATCH")
 
     def do_DELETE(self) -> None:  # noqa: N802
-        self._not_allowed()
+        self._handle_write("DELETE")
 
 
 def create_server(
@@ -456,9 +701,18 @@ def create_server(
     port: int = 8000,
     db: Database | None = None,
     quiet: bool = False,
+    providers: Any = None,
+    api: TerminalAPI | None = None,
+    admin_token: str | None = None,
+    arm_state: Any = None,
+    gateway: Any = None,
+    notifier_factory: Any = None,
 ) -> ThreadingHTTPServer:
-    """Create the read-only dashboard HTTP server. Call serve_forever() in a thread or main."""
-    app = DashboardApp(settings, db=db)
+    """Create the TraderPro Terminal HTTP server. Call serve_forever() in a thread or main."""
+    app = DashboardApp(
+        settings, db=db, providers=providers, api=api, admin_token=admin_token,
+        arm_state=arm_state, gateway=gateway, notifier_factory=notifier_factory,
+    )
     try:
         server = ThreadingHTTPServer((host, int(port)), DashboardHandler)
     except Exception:

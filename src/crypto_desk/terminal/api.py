@@ -1,0 +1,687 @@
+"""JSON API for TraderPro Terminal.
+
+Reads can be public. Writes are gated in the HTTP layer and re-checked here where relevant.
+No endpoint returns credential values. Live broker orders need env gates plus an armed session.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from ..config import Settings
+from ..db import Database
+from ..notify.telegram import TelegramNotifier
+from ..paper.trader import PaperTrader
+from ..risk.policy import RiskPolicy
+from ..utils import iso_utc, utc_now_ms
+from . import automation, sniper, ticket
+from . import live as live_mod
+from .features import FEATURE_MIGRATIONS, MIGRATION_NOTE
+from .providers import PublicDataError, PublicProviders
+from .universe import DEFAULT_WATCHLIST, UNDERLYING_BY_SYMBOL, get_instrument, normalize_crypto_symbol
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = int(status)
+        self.message = str(message)
+
+
+def _iso(ts_ms: Any) -> str | None:
+    try:
+        value = int(ts_ms)
+    except (TypeError, ValueError):
+        return None
+    return datetime.fromtimestamp(value / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _num(value: Any) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if out == out and out not in (float("inf"), float("-inf")) else None
+
+
+def _loads(raw: Any, default: Any) -> Any:
+    if raw in (None, ""):
+        return default
+    try:
+        return json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return default
+
+
+class TerminalAPI:
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        *,
+        providers: Any = None,
+        admin_token: str | None = None,
+        arm_state: live_mod.LiveArmState | None = None,
+        gateway: live_mod.AlpacaGateway | None = None,
+        notifier_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.providers = providers if providers is not None else PublicProviders()
+        self.admin_token = (admin_token if admin_token is not None else getattr(settings, "admin_token", "") or "").strip()
+        self.arm_state = arm_state or live_mod.LiveArmState()
+        self.gateway = gateway or live_mod.AlpacaGateway()
+        self._notifier_factory = notifier_factory or (lambda: TelegramNotifier(db))
+        self._seed()
+
+    # ------------------------------------------------------------------ seed/setup
+    def _seed(self) -> None:
+        now = utc_now_ms()
+        if int(self.db.scalar("SELECT COUNT(*) FROM watchlist") or 0) == 0:
+            rows = []
+            for symbol, cls in DEFAULT_WATCHLIST:
+                inst = get_instrument(symbol, "crypto" if cls == "crypto" else cls)
+                rows.append({"symbol": symbol, "asset_class": cls, "name": inst.name if inst else symbol, "added_at": now})
+            with self.db.session():
+                self.db.insert_rows("watchlist", ["symbol", "asset_class", "name", "added_at"], rows)
+        automation.ensure_default_rules(self.db, now_ms=now)
+        ticket.ensure_ticket_account(self.db, now_ms=now)
+
+    def _notifier(self) -> Any:
+        return self._notifier_factory()
+
+    # ------------------------------------------------------------------ auth
+    def write_access(self, token_header: str, client_ip: str, forwarded: bool) -> dict[str, Any]:
+        token = self.admin_token
+        if token:
+            supplied = str(token_header or "").strip()
+            if supplied and secrets.compare_digest(supplied, token):
+                return {"allowed": True, "reason": "admin token", "token_required": True}
+            return {
+                "allowed": False,
+                "reason": "This action needs the admin token. Enter it in Connections (sent as X-Desk-Token).",
+                "token_required": True,
+            }
+        if client_ip in {"127.0.0.1", "::1", "::ffff:127.0.0.1"} and not forwarded:
+            return {"allowed": True, "reason": "local request", "token_required": False}
+        return {
+            "allowed": False,
+            "reason": "Writes are locked on this host. Set DESK_ADMIN_TOKEN on the server, restart, and enter the token in Connections.",
+            "token_required": True,
+        }
+
+    # ------------------------------------------------------------------ queries/helpers
+    def _rows(self, sql: str, params: list[Any] | None = None) -> list[dict[str, Any]]:
+        frame = self.db.query(sql, params) if params is not None else self.db.query(sql)
+        return frame.to_dict(orient="records") if not frame.empty else []
+
+    def _paper_snapshot(self) -> dict[str, Any]:
+        account_id = self.settings.paper_account_id
+        account_rows = self._rows("SELECT * FROM paper_accounts WHERE account_id = ?", [account_id])
+        if not account_rows:
+            return {"exists": False, "account_id": account_id, "starting_cash": float(self.settings.paper_starting_cash)}
+        a = account_rows[0]
+        snap = self._rows("SELECT * FROM paper_equity WHERE account_id = ? ORDER BY ts DESC LIMIT 1", [account_id])
+        s = snap[0] if snap else None
+        starting = _num(a.get("starting_cash")) or 0.0
+        cash = _num(s.get("cash")) if s else _num(a.get("cash"))
+        equity = _num(s.get("equity")) if s else _num(a.get("last_equity"))
+        if equity is None:
+            equity = cash if cash is not None else starting
+        day_start = _num(a.get("day_start_equity")) or starting
+        positions_count = int(self.db.scalar("SELECT COUNT(*) FROM paper_positions WHERE account_id = ?", [account_id]) or 0)
+        return {
+            "exists": True,
+            "account_id": account_id,
+            "halted": bool(a.get("halted")),
+            "halt_reason": a.get("halt_reason"),
+            "starting_cash": starting,
+            "cash": cash,
+            "equity": equity,
+            "exposure": _num(s.get("exposure")) if s else None,
+            "drawdown": _num(s.get("drawdown")) if s else None,
+            "positions_value": _num(s.get("positions_value")) if s else None,
+            "high_water_mark": _num(s.get("high_water_mark") or a.get("high_water_mark")) if s else _num(a.get("high_water_mark")),
+            "day_pnl": (equity - day_start) if equity is not None else None,
+            "day_pnl_pct": ((equity - day_start) / day_start) if (equity is not None and day_start > 0) else None,
+            "return_pct": ((equity / starting - 1.0) if (equity is not None and starting > 0) else None),
+            "open_positions": positions_count,
+            "last_snapshot_ts": _iso(s.get("ts")) if s else None,
+            "updated_at": _iso(a.get("updated_at")) if a.get("updated_at") else None,
+        }
+
+    def _latest_validations(self, *, limit: int = 8) -> list[dict[str, Any]]:
+        rows = self._rows(
+            "SELECT v.validation_id, v.strategy_id, v.symbol, v.exchange, v.timeframe, v.passed, "
+            "v.metrics_json, v.created_at, s.template AS strategy_template "
+            "FROM validations v LEFT JOIN strategies s ON s.strategy_id = v.strategy_id "
+            "ORDER BY v.created_at DESC, v.validation_id DESC LIMIT 60"
+        )
+        latest: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in rows:
+            template = str(row.get("strategy_template") or "")
+            family = "ml" if "ml" in template.lower() else "rule"
+            key = (str(row.get("symbol") or ""), family)
+            if key in latest:
+                continue
+            metrics = _loads(row.get("metrics_json"), {})
+            hold = metrics.get("holdout") or {}
+            latest[key] = {
+                "validation_id": row.get("validation_id"),
+                "strategy_id": row.get("strategy_id"),
+                "symbol": row.get("symbol"),
+                "exchange": row.get("exchange"),
+                "timeframe": row.get("timeframe"),
+                "family": family,
+                "passed": bool(row.get("passed")),
+                "holdout": {
+                    "total_return": _num(hold.get("total_return")),
+                    "sharpe": _num(hold.get("sharpe")),
+                    "max_drawdown": _num(hold.get("max_drawdown")),
+                    "trades_closed": int(hold.get("trades_closed") or 0),
+                    "benchmark_return": _num(hold.get("benchmark_return")),
+                },
+                "created_at": _iso(row.get("created_at")),
+            }
+        ordered = [latest[k] for k in sorted(latest, key=lambda k: (k[0], 0 if k[1] == "ml" else 1))]
+        return ordered[:limit]
+
+    def _recent_news(self, *, limit: int = 8) -> list[dict[str, Any]]:
+        rows = self._rows(
+            "SELECT published_at, source, title, url, sentiment, sentiment_label FROM news_articles "
+            "ORDER BY published_at DESC, article_id DESC LIMIT ?", [int(limit)]
+        )
+        return [
+            {**r, "published_at": _iso(r.get("published_at")), "sentiment": _num(r.get("sentiment"))}
+            for r in rows
+        ]
+
+    def _latest_risk(self) -> dict[str, Any] | None:
+        rows = self._rows(
+            "SELECT ts, source, approved, halted, new_entries_allowed, reasons_json, checks_json "
+            "FROM risk_decisions ORDER BY ts DESC LIMIT 1"
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        return {
+            "ts": _iso(row.get("ts")),
+            "source": row.get("source"),
+            "approved": bool(row.get("approved")),
+            "halted": bool(row.get("halted")),
+            "new_entries_allowed": bool(row.get("new_entries_allowed")),
+            "reasons": _loads(row.get("reasons_json"), []),
+            "checks": _loads(row.get("checks_json"), []),
+        }
+
+    def _readiness(self) -> dict[str, Any]:
+        result = dict(self.gateway.readiness())
+        arm = self.arm_state.state()
+        result.update(
+            {
+                "armed": arm["armed"],
+                "armed_until": arm["armed_until"],
+                "armed_until_iso": _iso(arm["armed_until"]) if arm.get("armed_until") else None,
+                "remaining_seconds": arm["remaining_seconds"],
+                "arm_ttl_seconds": arm["ttl_seconds"],
+                "arm_phrase": arm["arm_phrase"],
+                "paper_gateway": {
+                    "active": True,
+                    "label": "Sim order ticket + strategy paper loop",
+                    "broker": "DuckDB paper ledgers",
+                },
+            }
+        )
+        return result
+
+    # ------------------------------------------------------------------ summary/read endpoints
+    def summary(self, *, write_access: dict[str, Any] | None = None) -> dict[str, Any]:
+        access = write_access or {"allowed": False, "reason": "not checked", "token_required": bool(self.admin_token)}
+        now = utc_now_ms()
+        scan = sniper.latest_scan(self.db, limit=6)
+        if scan is not None:
+            scan.pop("rejected", None)
+        rules = automation.list_rules(self.db)
+        runs = automation.recent_runs(self.db, limit=4)
+        counts = self.db.query(
+            "SELECT (SELECT COUNT(*) FROM candles) AS candles, (SELECT COUNT(*) FROM news_articles) AS news, "
+            "(SELECT COUNT(*) FROM strategies) AS strategies, (SELECT COUNT(*) FROM validations) AS validations, "
+            "(SELECT COUNT(*) FROM terminal_scans) AS scans"
+        ).iloc[0].to_dict()
+        paper = self._paper_snapshot()
+        risk = self._latest_risk()
+        readiness = self._readiness()
+        return {
+            "service": "traderpro",
+            "terminal": "TraderPro Terminal",
+            "generated_at": _iso(now),
+            "server_time_ms": now,
+            "mode": "paper_default_live_gated",
+            "safety": "Public market data. Paper execution is the default. Live broker orders are locked unless server env gates and an armed session allow them.",
+            "write_access": access,
+            "paper": paper,
+            "ticket": ticket.ticket_portfolio(self.db, order_limit=5),
+            "latest_scan": scan,
+            "sniper": {
+                "n_scans": int(counts.get("scans") or 0),
+                "last_scan_ts": _iso(scan.get("ts")) if scan else None,
+                "n_candidates": int(scan.get("n_candidates") or 0) if scan else 0,
+                "grade_counts": scan.get("grade_counts") if scan else None,
+            },
+            "automation": {
+                "total": len(rules),
+                "enabled": sum(1 for r in rules if r.get("enabled")),
+                "rules": rules,
+                "recent_runs": runs,
+            },
+            "validations": {
+                "total": int(counts.get("validations") or 0),
+                "latest": self._latest_validations(limit=4),
+            },
+            "data": {
+                "candles": int(counts.get("candles") or 0),
+                "news": int(counts.get("news") or 0),
+                "strategies": int(counts.get("strategies") or 0),
+            },
+            "risk": {
+                "policy": RiskPolicy().to_dict(),
+                "latest_decision": risk,
+                "halted": bool(paper.get("halted")) if paper.get("exists") else False,
+            },
+            "news": self._recent_news(limit=5),
+            "watchlist": self.watchlist(),
+            "live": readiness,
+            "connections": {
+                "paper_active": True,
+                "alpaca_configured": bool(readiness.get("configured")),
+                "alpaca_armed": bool(readiness.get("armed")),
+                "telegram_configured": bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID")),
+                "providers": self.providers.status(),
+            },
+        }
+
+    def quotes(self, scope: str = "all") -> dict[str, Any]:
+        scope = (scope or "all").strip().lower()
+        if scope not in {"all", "crypto", "stocks"}:
+            raise ApiError(400, "asset_class must be all, crypto, or stocks")
+        result = self.providers.quotes(scope)
+        watch = {(w["symbol"], w["asset_class"]) for w in self.watchlist()}
+        for quote in result.get("quotes") or []:
+            quote["watched"] = (quote.get("symbol"), quote.get("asset_class")) in watch or (
+                quote.get("symbol"), "etf" if quote.get("asset_class") == "etf" else quote.get("asset_class")
+            ) in watch
+        return result
+
+    def chart(self, symbol: str, asset_class: str = "crypto", timeframe: str = "1d") -> dict[str, Any]:
+        if not symbol:
+            raise ApiError(400, "symbol is required")
+        cls = (asset_class or "crypto").strip().lower()
+        if cls not in {"crypto", "stock", "etf"}:
+            raise ApiError(400, "asset_class must be crypto, stock, or etf")
+        try:
+            return self.providers.chart_data(symbol, cls, timeframe or "1d")
+        except PublicDataError as exc:
+            raise ApiError(502, str(exc)) from exc
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+
+    def options_underlyings(self) -> dict[str, Any]:
+        return {"underlyings": self.providers.option_underlyings(), "as_of": iso_utc(utc_now_ms())}
+
+    def options(self, underlying: str, expiration: str | None = None) -> dict[str, Any]:
+        sym = str(underlying or "").strip().upper()
+        if not sym:
+            raise ApiError(400, "underlying is required")
+        exp: str | None = None
+        if expiration not in (None, ""):
+            exp = str(expiration).strip()
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", exp):
+                raise ApiError(400, "expiration must use YYYY-MM-DD")
+            try:
+                datetime.strptime(exp, "%Y-%m-%d")
+            except ValueError as exc:
+                raise ApiError(400, "expiration must be a valid YYYY-MM-DD date") from exc
+        inst = UNDERLYING_BY_SYMBOL.get(sym)
+        if inst is not None:
+            cls = inst.asset_class
+        elif sym.endswith("-USD"):
+            cls = "crypto_option"
+        else:
+            cls = "stock_option"
+        try:
+            if cls == "crypto_option":
+                summary = self.providers.crypto_option_summary(sym, exp)
+            else:
+                summary = self.providers.stock_option_summary(sym, exp)
+        except PublicDataError as exc:
+            raise ApiError(502, str(exc)) from exc
+        return summary
+
+    def latest_sniper(self) -> dict[str, Any]:
+        return {"scan": sniper.latest_scan(self.db), "history": sniper.scan_history(self.db, limit=8)}
+
+    def watchlist(self) -> list[dict[str, Any]]:
+        rows = self._rows("SELECT symbol, asset_class, name, added_at FROM watchlist ORDER BY added_at ASC, symbol ASC")
+        for row in rows:
+            row["added_at"] = _iso(row.get("added_at"))
+        return rows
+
+    def add_watchlist(self, body: dict[str, Any]) -> dict[str, Any]:
+        symbol_raw = str(body.get("symbol") or "").strip()
+        cls = str(body.get("asset_class") or "").strip().lower()
+        if cls not in {"crypto", "stock", "etf"}:
+            raise ApiError(400, "asset_class must be crypto, stock, or etf")
+        inst = get_instrument(symbol_raw, "crypto" if cls == "crypto" else cls)
+        if inst is None or (cls == "crypto" and inst.asset_class != "crypto") or (cls in {"stock", "etf"} and inst.asset_class not in {"stock", "etf"}):
+            raise ApiError(400, f"unsupported {cls} symbol: {symbol_raw or '(empty)'}")
+        existing = self.db.query("SELECT COUNT(*) AS n FROM watchlist").iloc[0]["n"]
+        already = self.db.scalar("SELECT COUNT(*) FROM watchlist WHERE symbol = ? AND asset_class = ?", [inst.symbol, inst.asset_class])
+        if int(existing) >= 50 and not already:
+            raise ApiError(400, "watchlist limit reached (50 symbols)")
+        self.db.upsert_rows(
+            "watchlist", ["symbol", "asset_class", "name", "added_at"],
+            [{"symbol": inst.symbol, "asset_class": inst.asset_class, "name": inst.name, "added_at": utc_now_ms()}],
+        )
+        return {"watchlist": self.watchlist(), "added": {"symbol": inst.symbol, "asset_class": inst.asset_class}}
+
+    def remove_watchlist(self, symbol: str, asset_class: str) -> dict[str, Any]:
+        sym = str(symbol or "").strip().upper()
+        cls = str(asset_class or "").strip().lower()
+        if cls == "crypto":
+            sym = normalize_crypto_symbol(sym)
+        if not sym or not cls:
+            raise ApiError(400, "symbol and asset_class are required")
+        before = int(self.db.scalar("SELECT COUNT(*) FROM watchlist WHERE symbol = ? AND asset_class = ?", [sym, cls]) or 0)
+        self.db.execute("DELETE FROM watchlist WHERE symbol = ? AND asset_class = ?", [sym, cls])
+        return {"removed": before > 0, "watchlist": self.watchlist()}
+
+    def portfolio(self) -> dict[str, Any]:
+        account_id = self.settings.paper_account_id
+        paper = self._paper_snapshot()
+        paper_extra: dict[str, Any] = {}
+        if paper.get("exists"):
+            equity_curve = self._rows(
+                "SELECT ts, equity, cash, positions_value, exposure, drawdown FROM paper_equity "
+                "WHERE account_id = ? ORDER BY ts DESC LIMIT 160", [account_id]
+            )
+            equity_curve.reverse()
+            for point in equity_curve:
+                point["ts"] = _iso(point.get("ts"))
+            positions = self._rows(
+                "SELECT symbol, quantity, avg_entry_price, strategy_id, entry_ts, entry_fees FROM paper_positions "
+                "WHERE account_id = ? ORDER BY symbol", [account_id]
+            )
+            for p in positions:
+                p["entry_ts"] = _iso(p.get("entry_ts"))
+            orders = self._rows(
+                "SELECT order_id, ts, symbol, side, quantity, requested_quantity, status, fill_price, fee, "
+                "slippage_cost, notional, reason, strategy_id FROM paper_orders WHERE account_id = ? "
+                "ORDER BY ts DESC LIMIT 15", [account_id]
+            )
+            for o in orders:
+                o["ts"] = _iso(o.get("ts"))
+            trades = self._rows(
+                "SELECT trade_id, symbol, strategy_id, entry_ts, exit_ts, quantity, entry_price, exit_price, fees, "
+                "pnl, return_pct, exit_reason FROM paper_trades WHERE account_id = ? ORDER BY exit_ts DESC LIMIT 12",
+                [account_id],
+            )
+            for t in trades:
+                t["entry_ts"] = _iso(t.get("entry_ts"))
+                t["exit_ts"] = _iso(t.get("exit_ts"))
+            filled = self._rows("SELECT side, notional, fee FROM paper_orders WHERE account_id = ? AND status = 'filled'", [account_id])
+            realized = sum(float(r.get("pnl") or 0.0) for r in self._rows("SELECT pnl FROM paper_trades WHERE account_id = ?", [account_id]))
+            fees_paid = sum(_num(r.get("fee")) or 0.0 for r in filled)
+            buys = sum(_num(r.get("notional")) or 0.0 for r in filled if r.get("side") == "buy")
+            sells = sum(_num(r.get("notional")) or 0.0 for r in filled if r.get("side") == "sell")
+            starting = float(paper.get("starting_cash") or 0.0)
+            equity = float(paper.get("equity") or starting)
+            paper_extra = {
+                "equity_curve": equity_curve,
+                "positions": positions,
+                "orders": orders,
+                "trades": trades,
+                "cashflow": {
+                    "starting_cash": starting,
+                    "buy_notional": buys,
+                    "sell_notional": sells,
+                    "fees_paid": fees_paid,
+                    "realized_pnl": realized,
+                    "unrealized_pnl": equity - starting - realized,
+                    "cash": float(paper.get("cash") or 0.0),
+                    "equity": equity,
+                },
+            }
+        risk_policy = RiskPolicy()
+        decisions = self._rows(
+            "SELECT ts, source, approved, halted, new_entries_allowed, reasons_json, checks_json "
+            "FROM risk_decisions ORDER BY ts DESC LIMIT 5"
+        )
+        for d in decisions:
+            d["ts"] = _iso(d.get("ts"))
+            d["reasons"] = _loads(d.pop("reasons_json", None), [])
+            d["checks"] = _loads(d.pop("checks_json", None), [])
+        events = self._rows(
+            "SELECT ts, account_id, event_type, severity, message FROM risk_events ORDER BY ts DESC LIMIT 10"
+        )
+        for e in events:
+            e["ts"] = _iso(e.get("ts"))
+        return {
+            "paper": {**paper, **paper_extra},
+            "ticket": ticket.ticket_portfolio(self.db, order_limit=30),
+            "risk": {
+                "policy": risk_policy.to_dict(),
+                "decisions": decisions,
+                "events": events,
+                "latest": self._latest_risk(),
+            },
+            "generated_at": _iso(utc_now_ms()),
+        }
+
+    def research(self) -> dict[str, Any]:
+        strategy_counts = {
+            str(r["status"]): int(r["n"])
+            for r in self._rows("SELECT status, COUNT(*) AS n FROM strategies GROUP BY status")
+        }
+        experiment_counts = {
+            str(r["kind"]): int(r["n"])
+            for r in self._rows("SELECT kind, COUNT(*) AS n FROM experiments GROUP BY kind")
+        }
+        val_totals = self.db.query(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN passed THEN 1 ELSE 0 END), 0) AS p FROM validations"
+        ).iloc[0]
+        data_counts = self.db.query(
+            "SELECT (SELECT COUNT(*) FROM candles) AS candles, (SELECT COUNT(DISTINCT symbol) FROM candles) AS symbols, "
+            "(SELECT COUNT(*) FROM funding_rates) AS funding_rows, (SELECT COUNT(*) FROM news_articles) AS news_articles, "
+            "(SELECT COUNT(*) FROM anomalies) AS anomalies, (SELECT COUNT(*) FROM ml_models) AS ml_models"
+        ).iloc[0].to_dict()
+        strategies = self._rows(
+            "SELECT strategy_id, name, template, status, created_at FROM strategies "
+            "ORDER BY CASE WHEN status = 'validated' THEN 0 ELSE 1 END, created_at DESC, strategy_id ASC LIMIT 12"
+        )
+        for s in strategies:
+            s["created_at"] = _iso(s.get("created_at"))
+        report_row = self._rows(
+            "SELECT report_id, report_date, created_at, n_sections FROM report_runs ORDER BY created_at DESC LIMIT 1"
+        )
+        report = None
+        if report_row:
+            report = {**report_row[0], "created_at": _iso(report_row[0].get("created_at"))}
+        anomalies = self._rows(
+            "SELECT available_at, symbol, kind, direction, value, score FROM anomalies ORDER BY available_at DESC LIMIT 6"
+        )
+        for a in anomalies:
+            a["available_at"] = _iso(a.get("available_at"))
+        return {
+            "strategies": strategy_counts,
+            "experiments": experiment_counts,
+            "validations": {
+                "total": int(val_totals["n"] or 0),
+                "passed": int(val_totals["p"] or 0),
+                "latest": self._latest_validations(limit=16),
+            },
+            "data": {
+                "candles": int(data_counts.get("candles") or 0),
+                "symbols": int(data_counts.get("symbols") or 0),
+                "funding_rows": int(data_counts.get("funding_rows") or 0),
+                "news_articles": int(data_counts.get("news_articles") or 0),
+                "anomalies": int(data_counts.get("anomalies") or 0),
+                "ml_models": int(data_counts.get("ml_models") or 0),
+            },
+            "strategy_rows": strategies,
+            "anomalies": anomalies,
+            "news": self._recent_news(limit=12),
+            "latest_report": report,
+            "migrations": list(FEATURE_MIGRATIONS),
+            "migration_note": MIGRATION_NOTE,
+        }
+
+    def connections(self) -> dict[str, Any]:
+        provider_status = self.providers.status()
+        return {
+            "providers": provider_status.get("providers") or [],
+            "provider_errors": provider_status.get("last_errors") or {},
+            "cache_entries": provider_status.get("cache_entries") or 0,
+            "live": self._readiness(),
+            "execution_audits": live_mod.recent_audits(self.db, limit=12),
+            "telegram": {
+                "configured": bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID")),
+                "mode": "telegram" if (os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID")) else "dry-run outbox",
+            },
+            "paper_gateway": {"active": True, "book": "sim-ticket", "strategy_account": self.settings.paper_account_id},
+            "migrations": list(FEATURE_MIGRATIONS),
+            "migration_note": MIGRATION_NOTE,
+            "as_of": _iso(utc_now_ms()),
+        }
+
+    # ------------------------------------------------------------------ write endpoints
+    def scan_sniper(self, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return sniper.run_sniper_scan(self.settings, self.db, self.providers, body)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+
+    def automation_rules(self) -> dict[str, Any]:
+        return {
+            "rules": automation.list_rules(self.db),
+            "runs": automation.recent_runs(self.db, limit=25),
+            "kinds": sorted(automation.RULE_KINDS),
+        }
+
+    def create_automation_rule(self, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            rule = automation.create_rule(self.db, body)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        return {"rule": rule, "rules": automation.list_rules(self.db)}
+
+    def update_automation_rule(self, rule_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            rule = automation.update_rule(self.db, rule_id, body)
+        except KeyError as exc:
+            raise ApiError(404, str(exc)) from exc
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        return {"rule": rule, "rules": automation.list_rules(self.db)}
+
+    def delete_automation_rule(self, rule_id: str) -> dict[str, Any]:
+        try:
+            automation.delete_rule(self.db, rule_id)
+        except KeyError as exc:
+            raise ApiError(404, str(exc)) from exc
+        return {"deleted": True, "rule_id": rule_id, "rules": automation.list_rules(self.db)}
+
+    def run_automation_rule(self, rule_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            rule = automation.get_rule(self.db, rule_id)
+        except KeyError as exc:
+            raise ApiError(404, str(exc)) from exc
+        result = automation.run_rule(
+            self.settings, self.db, rule, trigger="manual", providers=self.providers, notifier=self._notifier()
+        )
+        if result.get("status") == "skipped":
+            raise ApiError(409, result.get("summary") or "rule is already running")
+        return {"result": result, "rule": automation.get_rule(self.db, rule_id)}
+
+    def ticket_preview(self, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return ticket.preview_ticket(self.db, self.providers, self.settings, body)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except PublicDataError as exc:
+            raise ApiError(502, str(exc)) from exc
+
+    def ticket_order(self, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return ticket.submit_ticket_order(self.settings, self.db, self.providers, body)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except PublicDataError as exc:
+            raise ApiError(502, str(exc)) from exc
+
+    def run_paper_cycle(self) -> dict[str, Any]:
+        trader = PaperTrader(self.settings, self.db, notifier=self._notifier())
+        try:
+            summary = trader.step()
+        except Exception as exc:  # noqa: BLE001 - keep the dashboard informed
+            raise ApiError(502, f"paper cycle failed: {type(exc).__name__}: {exc}") from exc
+        finally:
+            trader.close()
+        return {
+            "status": summary.get("status"),
+            "ts": _iso(summary.get("ts")),
+            "equity": summary.get("equity"),
+            "cash": summary.get("cash"),
+            "exposure": summary.get("exposure"),
+            "drawdown": summary.get("drawdown"),
+            "halted": summary.get("halted"),
+            "reasons": summary.get("reasons") or [],
+            "fills": summary.get("fills") or [],
+            "orders": len(summary.get("orders") or []),
+            "signals": {
+                sym: {
+                    "strategy_id": d.get("strategy_id"),
+                    "signal": d.get("signal"),
+                    "block_reason": d.get("block_reason"),
+                }
+                for sym, d in (summary.get("signals") or {}).items()
+            },
+        }
+
+    def arm_live(self, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            self.arm_state.arm(str(body.get("phrase") or ""), self.gateway.readiness())
+        except live_mod.LiveTradingLocked as exc:
+            raise ApiError(403, str(exc)) from exc
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        return {"live": self._readiness()}
+
+    def disarm_live(self) -> dict[str, Any]:
+        self.arm_state.disarm()
+        return {"live": self._readiness()}
+
+    def live_test(self) -> dict[str, Any]:
+        try:
+            return self.gateway.test_connection()
+        except live_mod.LiveTradingLocked as exc:
+            raise ApiError(403, str(exc)) from exc
+        except live_mod.LiveOrderError as exc:
+            raise ApiError(502, str(exc)) from exc
+
+    def live_order(self, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return live_mod.submit_live_order(self.db, self.arm_state, self.gateway, body)
+        except live_mod.LiveTradingLocked as exc:
+            raise ApiError(403, str(exc)) from exc
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except live_mod.LiveOrderError as exc:
+            raise ApiError(502, str(exc)) from exc
+
+
+__all__ = ["ApiError", "TerminalAPI"]

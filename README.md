@@ -1,49 +1,127 @@
-# Crypto Research Desk
+# TraderPro Terminal
 
-A personal, public-data-only cryptocurrency research desk in Python (CCXT, Pandas, DuckDB).
+A personal, public-data trading workstation in Python (stdlib HTTP, DuckDB, NumPy, Pandas, CCXT
+for the original research feed). It combines the original crypto research desk with a new
+multi-asset terminal for crypto spot, US stocks/ETFs, crypto options, and US stock options.
 
-It fetches real public OKX candles, funding history, tickers, and public RSS news; detects
-volume and funding anomalies; scores news sentiment; generates bounded strategy candidates;
-backtests them with realistic costs and no look-ahead; validates them on an untouched holdout
-with an independent simulator; controls risk in a separate module; runs a **simulated**
-paper-trading account; sends Telegram notifications (or records dry-run messages locally); and
-writes an automated daily Markdown report. An optional machine-learning signal generator
-(cost-aware L2 logistic regression) trains causally on the training window only and must pass
-the same holdout gates and paper-trading eligibility rules; the rule templates remain the
-baseline.
+What it does:
 
-**Safety:** it never reads exchange API keys, never accesses funded accounts, and never sends
-real orders. Only `src/crypto_desk/safety.py` imports `ccxt` and it exposes public read methods
-only. Paper fills exist only in DuckDB.
+- **TraderPro Terminal UI** at `/`: dark single-page app with Overview, Sniper, Markets,
+  Options, Automation, Portfolio, Risk, Research, and Connections views. The old server-rendered
+  dashboard stays at `/classic`.
+- **Sniper scanner**: transparent rule-based grading for crypto spot, stocks/ETFs, and options
+  underlyings (trend, RSI, ATR, volume, structure, spread, volatility). Each setup gets a grade
+  (A+ to D), entry/stop/target plan, reward/risk, and position size.
+- **Options desk**: chain analytics for OKX crypto options and MarketData.app US stock options:
+  expiry picker, ATM implied volatility, 25-delta skew, put/call ratios, max pain, expected move,
+  near-the-money chain with greeks, and descriptive tags.
+- **Markets**: public quotes and candlestick charts (SMA20/SMA50, volume, RSI, ATR), watchlist
+  with add/remove.
+- **Automation**: DuckDB-stored rules (`sniper_scan`, `options_scan`, `paper_cycle`,
+  `daily_report`) with a background scheduler, run history, Telegram alerts or dry-run outbox.
+  Sniper rules can place simulated ticket orders under explicit caps (grade, all-in USD per
+  order, orders per run, orders per day). Automation never sends live orders.
+- **Portfolio & ticket**: strategy paper account plus a separate simulated order ticket
+  (`sim-ticket`, $100k) with market and marketable-limit fills at public top of book plus costs,
+  cashflow ledger, positions, and realized PnL.
+- **Risk**: policy limits, latest risk decision and checks, events, and a position-size
+  calculator.
+- **Research**: holdout validations, strategy registry, experiments, global news pulse, and the
+  latest Markdown report preview.
+- **Feature map**: adaptations inspired by 14 named open-source projects (see Connections).
+
+**Safety:** public market data only. Paper trading is the default. The optional Alpaca live
+gateway is limit-only and stays locked unless server env gates (`ALPACA_API_KEY`,
+`ALPACA_API_SECRET`, `ALPACA_ENV`, `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS`) **and** an
+armed browser session (`ARM LIVE TRADING`, 15-minute TTL) allow it. Live orders are limit-only
+with a server-side USD notional cap (`DESK_LIVE_MAX_NOTIONAL`, default 5000; options use a 100x
+multiplier). Every armed attempt, including validation rejections, is written to
+`execution_audit`. Automation rules cannot send live orders. The live adapter was tested with
+mocked HTTP only; it was never verified against a funded account and no real order was placed
+during development. Only `src/crypto_desk/safety.py`
+imports `ccxt` (public read methods only).
 
 ## Quick start
 
 ```bash
 uv sync --extra dev
 uv run desk init                 # create data/desk.duckdb and the paper account
-uv run desk daily                # fetch, analyze, research, paper trade, report, notify
-uv run desk status               # stored counts, experiments, validations, paper state
-uv run desk report daily         # regenerate the report from stored data
+uv run desk serve --port 8000    # TraderPro Terminal at http://127.0.0.1:8000/
 ```
 
-The report is written to `reports/daily_<YYYY-MM-DD>.md`. DuckDB data lives in
-`data/desk.duckdb`. Reports and alerts never invent values: missing data is shown as `n/a` or
-as an explicit empty-section note.
+On loopback without `DESK_ADMIN_TOKEN`, read and write actions work directly. Behind the reverse
+proxy, set `DESK_ADMIN_TOKEN` on the server, open Connections in the terminal, and enter the same
+token; the browser sends it as `X-Desk-Token` and keeps it in sessionStorage only.
+
+Other useful commands: `uv run desk daily`, `uv run desk status`, `uv run desk paper status`,
+`uv run desk report daily`. The report is written to `reports/daily_<YYYY-MM-DD>.md`; DuckDB data
+lives in `data/desk.duckdb`.
 
 Without `uv` on Windows: `.venv/Scripts/python.exe -m crypto_desk <command>`; on macOS/Linux:
-`.venv/bin/python -m crypto_desk <command>`. You can also install and run `desk` directly.
+`.venv/bin/python -m crypto_desk <command>`.
 
-## Verify real data and tests
+## Public data providers (no API keys)
 
-```bash
-uv run pytest                                            # offline tests (live network tests skip)
-RUN_NETWORK_TESTS=1 uv run pytest tests/test_network.py  # live public OKX check (Git Bash)
-uv run desk data verify                                  # refetch recent bars and compare with DuckDB
-uv run desk data quality                                 # gap / OHLC / duplicate checks
-uv run desk report daily                                 # inspect the generated Markdown
-```
+| Provider | Used for | Notes |
+| --- | --- | --- |
+| OKX public REST | Crypto spot quotes, candles, crypto options instruments/tickers/summary, index price | Closed candles only; crypto option premiums are in the base coin; public option summary has no open interest, so crypto PCR uses volume. |
+| Yahoo Finance chart and options | US stock/ETF candles, quote fallback, and option-chain fallback | Requires a browser User-Agent; uses a short-lived cookie and crumb for option chains. Quotes may be delayed. Outside US market hours, option bids and implied volatility can be zero or stale; the terminal hides unquoted IV. Yahoo does not provide greeks, so skew uses OTM implied volatility. |
+| MarketData.app free tier | US stock/ETF quotes, option expirations, option chains | Free public tier may be delayed and returns HTTP 401 for some symbols (for example NVDA, SPY, TSLA, QQQ); stock option chains then fall back to Yahoo Finance. |
 
-On PowerShell, set `$env:RUN_NETWORK_TESTS = "1"` before the live test.
+Public endpoints can be rate-limited or delayed. The terminal shows source labels, delayed flags,
+and recent feed errors instead of hiding them.
+
+## Terminal actions
+
+- **Sniper**: choose market scope (all, crypto, stocks, options), timeframe, minimum grade,
+  optional symbols, risk %, and plan equity. Scans are stored in `terminal_scans` and
+  `sniper_candidates`; rejected candidates show exact reasons.
+- **Options**: pick an underlying (BTC-USD, ETH-USD, AAPL, NVDA, TSLA, SPY, QQQ), pick an expiry
+  (provider default by default, or any listed expiry date), and load the chain. The API accepts
+  `expiration=YYYY-MM-DD`. Analytics are descriptive, not advice.
+- **Automation**: seeded rules include two enabled rules: "Sniper scan - all markets" every 300
+  seconds (alerts on grade A or higher; Telegram when configured, otherwise dry-run outbox) and
+  "Sniper paper execution" every 900 seconds. The paper execution rule opens long simulated ticket
+  buys for grade A or higher setups under explicit caps: max $250 all-in (notional plus fee) per
+  order, 1 order per run, 2 orders per day per rule. A server ceiling also caps all automation
+  orders at 20 orders and $5,000 all-in per UTC day across all rules. It buys spot crypto,
+  stocks, and ETFs only (no option orders, no shorting). Fills need a valid public bid/ask and a
+  fresh quote (crypto up to 120 seconds old, US stocks/ETFs up to 30 minutes), so stale or
+  closed-market stock quotes are skipped. The options review, paper cycle, and report refresh
+  rules are seeded disabled. Any Sniper rule can enable the "Place simulated ticket orders"
+  option and set its own caps; option/report/paper rules cannot. The ticket still applies cash,
+  minimum size, and 25% equity checks. On an existing database that has the original four
+  default rules, startup adds the paper execution rule if it is missing. Create, edit, pause,
+  run now, or delete rules; runs are append-only in `automation_runs`. Automation rules never
+  send live orders.
+- **Paper ticket**: buy or sell crypto spot, stocks, or ETFs using quantity or notional with
+  market or limit orders. Market and marketable-limit orders fill against the public ask/bid plus
+  fees and slippage. Buy fees are added to cost basis so realized PnL reconciles with cash.
+  Resting limits are recorded open and do not auto-fill in this build. No shorting; max order
+  size is 25% of ticket equity. Automation can place market buys on this ticket when a Sniper
+  rule enables `paper_ticket`; each order records its rule origin, and the rule's daily cap counts
+  only that rule's automation-origin orders. Automation previews also require a valid spread and
+  a fresh quote and reject orders whose all-in debit would pass the cap.
+- **Live limit ticket** (Connections): enabled only when unlocked by env gates and armed with the
+  phrase. Real-money orders require a confirmation dialog. Server-side checks reject orders above
+  the notional cap before anything is sent. Every armed attempt is recorded in `execution_audit`;
+  keys are never returned to the browser.
+
+## Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DESK_DATA_DIR` | `data` | DuckDB directory (`desk.duckdb`). |
+| `DESK_REPORT_DIR` | `reports` | Markdown report directory. |
+| `DESK_EXCHANGE`, `DESK_SYMBOLS`, `DESK_TIMEFRAME`, `DESK_HISTORY_DAYS`, `DESK_FUNDING_DAYS` | see config | Original research desk settings. |
+| `DESK_BIND_HOST`, `PORT` | `127.0.0.1`, `8000` | Bind address for `desk serve`. |
+| `DESK_SCHEDULE_AT` | empty (off) | Optional UTC `HH:MM` daily research pipeline. |
+| `DESK_ADMIN_TOKEN` | empty | Required for terminal writes behind a reverse proxy; browser sends `X-Desk-Token`. Without it, writes work only from direct loopback requests with no forwarding headers. |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | unset | Optional real Telegram alerts; otherwise dry-run outbox rows. |
+| `ALPACA_API_KEY`, `ALPACA_API_SECRET` | unset | Optional Alpaca gateway credentials, read from server env only. |
+| `ALPACA_ENV` | `paper` | `paper` (Alpaca paper endpoint) or `live` (real money). |
+| `DESK_LIVE_TRADING` | unset | Must equal `I_UNDERSTAND_REAL_ORDERS` to unlock live order submission. |
+| `DESK_LIVE_MAX_NOTIONAL` | `5000` | Server-side USD notional cap for one live order (options use a 100x multiplier; clamped to 10 through 10,000,000). |
 
 ## Commands
 
@@ -51,82 +129,72 @@ On PowerShell, set `$env:RUN_NETWORK_TESTS = "1"` before the live test.
 | --- | --- |
 | `desk init` | Create schema, directories, and the paper account. |
 | `desk status` | Show stored data counts, experiments, validations, paper state, latest report. |
-| `desk data fetch` | Fetch public closed candles, funding rates, and live tickers. |
-| `desk data verify` | Compare recent stored closed bars with the exchange feed. |
-| `desk data quality` | Show recent data-quality checks. |
-| `desk anomalies detect` / `list` | Recompute and list causal volume/funding anomalies. |
-| `desk news fetch` / `list` | Fetch public RSS feeds, score lexicon sentiment, list articles. |
-| `desk strategies generate [--include-ml]` / `list` | Generate the bounded candidate grid and list the registry. |
-| `desk backtest run --strategy-id ID` | Exploratory full-sample backtest (in-sample only, recorded). |
-| `desk research run [--include-ml]` | Generate, screen on train, select one candidate per family, validate on holdout. |
-| `desk validate run --strategy-id ID` | Holdout validation for one registered strategy. |
-| `desk paper init` / `step` / `status` / `run` | Simulated trading only; uses validated strategies. |
-| `desk notify test` | Check Telegram; records a dry-run message if credentials are not set. |
+| `desk data fetch` / `verify` / `quality` | Public OKX candles/funding/tickers, verification, quality checks. |
+| `desk anomalies detect` / `list` | Causal volume/funding anomalies. |
+| `desk news fetch` / `list` | Public RSS ingest and lexicon sentiment. |
+| `desk strategies generate [--include-ml]` / `list` | Bounded candidate grid and registry. |
+| `desk backtest run --strategy-id ID` | Exploratory in-sample backtest (recorded). |
+| `desk research run [--include-ml]` | Train selection and holdout validation. |
+| `desk validate run --strategy-id ID` | Holdout validation for one strategy. |
+| `desk paper init` / `step` / `status` / `run` | Simulated strategy paper trading only. |
+| `desk notify test` | Telegram check or dry-run record. |
 | `desk report daily` | Write the Markdown report from DuckDB. |
 | `desk daily [--include-ml]` | Full daily pipeline and report. |
-| `desk schedule --at 06:00 [--include-ml]` | Run the daily pipeline automatically at that UTC time. |
-| `desk serve [--port 8000] [--paper-interval 300] [--schedule-at 06:00] [--include-ml]` | Read-only HTTP dashboard (`/`, `/api/status`, `/report`, `/healthz`) and continuous paper-trading loop; optional daily scheduler thread. |
-
-Global options: `desk --data-dir PATH --report-dir PATH <command>`. Environment variables:
-`DESK_DATA_DIR`, `DESK_REPORT_DIR`, `DESK_EXCHANGE` (default `okx`), `DESK_FUNDING_EXCHANGE`,
-`DESK_SYMBOLS`, `DESK_TIMEFRAME`, `DESK_HISTORY_DAYS`, `DESK_FUNDING_DAYS`.
+| `desk schedule --at 06:00 [--include-ml]` | Daily pipeline scheduler. |
+| `desk serve [--port 8000] [--paper-interval 300] [--schedule-at 06:00] [--include-ml] [--no-automation]` | TraderPro Terminal (`/`), classic desk (`/classic`), JSON API (`/api/terminal/*`, `/api/status`), continuous paper loop, and automation loop (disable with `--no-automation`). |
 
 ## Optional machine-learning signals
 
 The default candidate grid stays the 52 rule baseline candidates. Add `--include-ml` to
-`strategies generate`, `research run`, `daily`, `schedule`, or `serve` to add 1 optional
-`ml_logistic` candidate: cost-aware L2 logistic regression on 23 causal features (NumPy
-only, L2 penalty 10). It predicts whether the forward 12-bar return from the next open
-clears a 50 bps cost hurdle (fees, slippage, impact, plus a small buffer), enters when the
-probability is at least 0.50, and holds for 12 bars to match the label horizon.
+`strategies generate`, `research run`, `daily`, `schedule`, or `serve` to add the optional
+cost-aware `ml_logistic` candidate (L2 logistic regression, causal features, forward 12-bar
+label net of a 50 bps cost hurdle). It must pass the same holdout gates and paper eligibility
+rules; rule templates remain the baseline. Holdout reuse caveat: changing the model after
+seeing earlier holdout results reuses the same historical split, so treat those results as
+research evidence.
 
-- Cost-aware label: the label is 1 only when the forward return exceeds the round-trip
-  cost hurdle. Hourly direction labels and per-bar exits churned against costs.
-- Horizon-aligned holding: a signal holds for the label horizon instead of re-checking
-  every hour, so turnover matches the predicted move.
-- Training screen: walk-forward refits on strictly earlier training rows only.
-- Holdout: one model is fitted on the training window only (labels that would end past the
-train boundary are excluded), scored on the untouched holdout, and stored in `ml_models`.
-- Same gates and paper eligibility: ML validations use the same gate list, fail/demote rules,
-  and paper trading loads the frozen stored artifact without retraining. Missing, mismatched,
-  or stale artifacts block orders.
-- Comparison: when ML is enabled, the best eligible rule candidate and the best eligible ML
-  candidate are each validated on the same holdout split; the report shows a Family column.
-- Holdout reuse: each validation scores its chronological holdout once, but changing the
-  model after seeing earlier holdout results reuses the same historical split. Treat such
-  results as research evidence, not a fresh out-of-sample test.
+## Feature map from named projects
+
+The Connections view lists all 14 projects named in the request (OpenStock appears twice in the
+request, so it has one entry): hummingbot, freqtrade, nautilus_trader, Lean, Open-Papertrade,
+TradeMaster, OpenStock, QuantDinger, Stock-Prediction-Models, FinceptTerminal, OpenBB,
+worldmonitor, yorkeccak/finance, and innotelinc/cashflow.
+
+These are **feature-level adaptations, not copied or vendored code**. Examples: spread/liquidity
+gates and cost-aware fills (hummingbot), dry-run automation and alerts (freqtrade), event-style
+run and execution audit tables (nautilus_trader), multi-asset analytics and independent risk
+(Lean), simulated ticket ledger (Open-Papertrade), watchlist/chart/Sniper alerts (OpenStock),
+rule-driven scan/paper/report automation (QuantDinger), optional holdout-gated ML
+(Stock-Prediction-Models), dark terminal UI and option analytics (FinceptTerminal),
+multi-provider public data and news pulse (OpenBB, worldmonitor), research workspace
+(yorkeccak/finance), and a two-book paper cashflow ledger for innotelinc/cashflow (the GitHub
+repository returned 404 without access). Not included: market making, colocated low-latency
+execution, RL model zoo, multi-leg options routing, and options chain history.
 
 ## Deployment
 
-`Dockerfile` builds a Python 3.12 image that runs `desk serve --include-ml --paper-interval 300 --paper-refresh-days 3` with
-port `8000`, health check `/healthz`, data volume `/app/data`, and report volume
-`/app/reports`. The `serve` command runs the continuous paper-trading loop every 300 seconds
-and refreshes a 3-day public candle window before each cycle. Each cycle also regenerates the
-daily report in `/app/reports` so `/report` stays current. The daily scheduler is off by
-default (`DESK_SCHEDULE_AT=` is empty); set it to `HH:MM` to enable the daily pipeline too.
-`/api/status` includes `latest_paper_cycle`: the latest validated-strategy signals, metrics
-such as funding z-scores and ML probability, and risk block reasons.
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the Coolify, NPM, and DNS steps.
-
-## Telegram notifications
-
-By default messages are saved to the `notifications` table with status `dry_run`; nothing is
-sent. To send real messages to your own chat, set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`
-in your environment and run `uv run desk notify test`. The token is never stored in DuckDB,
-printed, or included in error text. Live Telegram delivery was not verified during development
-because no credentials were configured.
-
-## Documentation
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture, how each of the 10
-components works, the DuckDB schema, look-ahead controls, risk limits, verification steps, and
-limitations.
+`Dockerfile` builds a Python 3.12 image that runs
+`desk serve --include-ml --paper-interval 300 --paper-refresh-days 3` on port `8000` with
+volumes `/app/data` and `/app/reports`. The terminal is at `/`; set `DESK_ADMIN_TOKEN` in
+Coolify so writes work through NPM. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Coolify,
+NPM, and DNS steps and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for internals.
 
 ## Limitations
 
-- Data defaults to public OKX spot candles/funding; other venues can be blocked or have gaps.
+- Data defaults to public OKX spot/funding; other venues can be blocked or have gaps.
 - Strategies are long-only spot and costs are simulated (15 bps fee, 5 bps slippage, capped
-  square-root impact).
+  square-root impact). The ticket uses stock costs (0 bps fee, 2 bps slippage, 5 bps impact
+  coefficient, 30 bps cap) for stocks/ETFs.
+- Sniper grades and options analytics are descriptive research output, not predictions or
+  investment advice. No profitability is promised or implied.
 - News sentiment is a transparent lexicon baseline; public RSS feeds only expose recent items.
 - Paper fills use public top-of-book quotes plus costs and are simulations, not real fills.
-- Nothing here is financial advice, and no profitability is promised or implied.
+- The live Alpaca adapter is mock-tested only and is not verified against a funded account.
+- Resting limit orders in the sim ticket do not auto-fill; option trading is analytics only
+  (no option order routing in the sim ticket, crypto or stock).
+- Automation ticket orders are simulated market buys only. They need an eligible LONG spot
+  crypto, stock, or ETF setup that passes the rule grade and caps, plus a fresh quote with a
+  valid bid/ask. Each rule's per-order cap is $10 to $10,000 all-in.
+- MarketData.app's free tier rejected non-AAPL stock option chains during testing; those chains
+  use Yahoo Finance fallback data, which has no greeks and may lack usable IVs when the US
+  market is closed.

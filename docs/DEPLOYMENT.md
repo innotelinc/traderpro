@@ -9,8 +9,13 @@ Target:
 - Live topology: Coolify app `traderpro` on the `localhost` server, published on host port
   `8797` (`8797:8000`), behind Nginx Proxy Manager (NPM) on `192.168.1.54`.
 
-This service is public-data research and simulated paper trading only. Do not add exchange API
-keys. Optional Telegram variables are `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+This service uses public market data. Paper trading is the default. The TraderPro Terminal is
+served at `/` and the classic research dashboard at `/classic`. Write actions in the terminal
+need `DESK_ADMIN_TOKEN` because NPM forwards client headers. The optional Alpaca live gateway
+stays locked unless `ALPACA_API_KEY`, `ALPACA_API_SECRET`, `ALPACA_ENV`, and
+`DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS` are set and the browser session is armed. It was
+mock-tested only and is not verified against a funded account. Optional Telegram variables are
+`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 
 ## 1. Build and run locally
 
@@ -21,15 +26,24 @@ docker run --rm -p 8000:8000 \
   traderpro:local
 ```
 
-Open `http://127.0.0.1:8000/`; JSON status is `/api/status`; raw latest report is `/report`.
+Open `http://127.0.0.1:8000/` for the TraderPro Terminal (`/classic` for the legacy dashboard);
+JSON status is `/api/status`; raw latest report is `/report`.
 Without Docker: `uv run desk serve --port 8000 --include-ml` (uses the local `data/` and
 `reports/`).
 
-The container starts the dashboard and a continuous paper-trading loop
-(`desk serve --include-ml --paper-interval 300 --paper-refresh-days 3`). The loop runs one
-paper cycle every 300 seconds and refreshes a 3-day public candle window before each cycle.
-The daily scheduler is off by default (`DESK_SCHEDULE_AT=` is empty). Set `DESK_SCHEDULE_AT`
-to a UTC `HH:MM` value to enable the daily pipeline too.
+The container starts the terminal server, a continuous paper-trading loop, and the automation
+rule loop (`desk serve --include-ml --paper-interval 300 --paper-refresh-days 3`). The paper
+loop runs one cycle every 300 seconds and refreshes a 3-day public candle window before each
+cycle. Automation rules are seeded on first start; the enabled defaults are "Sniper scan - all
+markets" every 300 seconds and "Sniper paper execution" every 900 seconds. The paper execution
+rule places simulated ticket buys under explicit caps (max $250 all-in per order, 1 order per
+run, 2 orders per day per rule, grade A or higher, LONG spot crypto/stocks/ETFs only). A server
+ceiling caps all automation at 20 orders and $5,000 all-in per UTC day, and fills require a
+valid bid/ask and a fresh quote (crypto 2 min, US quotes 30 min). It never sends live orders.
+Existing databases with the original four default rules get the paper execution rule added on
+startup. Use `--no-automation` locally to disable the rule loop. The daily scheduler is off
+by default (`DESK_SCHEDULE_AT=` is empty). Set `DESK_SCHEDULE_AT` to a UTC `HH:MM` value to
+enable the daily pipeline too.
 
 Environment variables:
 
@@ -38,8 +52,13 @@ Environment variables:
 | `DESK_DATA_DIR` | `/app/data` (container) | DuckDB directory (`desk.duckdb`). |
 | `DESK_REPORT_DIR` | `/app/reports` (container) | Markdown reports directory. |
 | `DESK_SCHEDULE_AT` | empty (off) | UTC `HH:MM` for the optional daily pipeline; empty disables it. |
-| `DESK_BIND_HOST` | `0.0.0.0` (container) | Dashboard bind host. |
-| `PORT` | `8000` | Dashboard port (Coolify can override). |
+| `DESK_BIND_HOST` | `0.0.0.0` (container) | Terminal bind host. |
+| `PORT` | `8000` | Terminal port (Coolify can override). |
+| `DESK_ADMIN_TOKEN` | unset | Required for terminal writes through NPM (browser sends `X-Desk-Token`). Without it, writes work only from direct loopback requests. |
+| `ALPACA_API_KEY`, `ALPACA_API_SECRET` | unset | Optional Alpaca gateway keys, server env only. Leave unset to keep live routing locked. |
+| `ALPACA_ENV` | `paper` | `paper` or `live` when the Alpaca gateway is configured. |
+| `DESK_LIVE_TRADING` | unset | Must be `I_UNDERSTAND_REAL_ORDERS` to unlock live order submission. |
+| `DESK_LIVE_MAX_NOTIONAL` | `5000` | Server-side USD notional cap for one live order (options use 100x; clamped to 10 through 10,000,000). |
 | `DESK_EXCHANGE` | `okx` | Public market venue. |
 | `DESK_SYMBOLS` | `BTC/USDT,ETH/USDT,SOL/USDT` | Research universe. |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | unset | Optional; without them alerts are local dry-run rows. |
@@ -70,11 +89,13 @@ Use a GitHub PAT or SSH key with `repo` access for pushes. Do not commit tokens.
    - `/app/data`
    - `/app/reports`
 6. Environment variables: keep defaults or set `DESK_SYMBOLS`, `TELEGRAM_*`; optional
-   `DESK_SCHEDULE_AT=06:00`.
+   `DESK_SCHEDULE_AT=06:00`. Set `DESK_ADMIN_TOKEN` to a long random secret so terminal writes
+   work through NPM, then enter the same token in Connections in the browser. Leave `ALPACA_*`
+   and `DESK_LIVE_TRADING` unset unless you explicitly configure live routing.
 7. Ports mapping: set `8797:8000` in Coolify. Do not also enable Coolify's own Traefik
    domain for this app; the host port is proxied by NPM.
-8. Deploy and watch logs for `Continuous paper loop started` and `Read-only dashboard`. Check
-   `http://192.168.1.85:8797/healthz` and the public URL.
+8. Deploy and watch logs for `Continuous paper loop started` and `TraderPro Terminal:
+   http://...`. Check `http://192.168.1.85:8797/healthz` and the public URL.
 
 ## 4. Nginx Proxy Manager
 
@@ -118,12 +139,17 @@ for `trader.innotel.tech`.
 curl -sS https://trader.innotel.tech/healthz
 curl -sS https://trader.innotel.tech/api/status
 curl -sS -o /dev/null -w '%{http_code}\n' https://trader.innotel.tech/
+curl -sS -o /dev/null -w '%{http_code}\n' https://trader.innotel.tech/classic
+curl -sS https://trader.innotel.tech/api/terminal/summary | head -c 400
+curl -sS 'https://trader.innotel.tech/api/terminal/options?underlying=BTC-USD' | head -c 400
 curl -sS -o /dev/null -w '%{http_code}\n' https://trader.innotel.tech/report
 ```
 
 Expected: `/healthz` returns `{"service":"traderpro","status":"ok",...}`; `/api/status`
-returns HTTP 200 with `mode: "research_and_paper_only"` and `safety` text; `/` returns 200
-HTML; `/report` returns 200 Markdown. Coolify should show `running:healthy`. After the first
+returns HTTP 200 with `mode: "research_and_paper_only"` and `safety` text; `/` returns the
+terminal HTML; `/classic` returns the legacy HTML; `/api/terminal/summary` returns terminal
+state including `write_access`; `/report` returns 200 Markdown. Coolify should show
+`running:healthy`. After the first
 ML-enabled pipeline completes, `/api/status` shows stored `ml_models` and latest validations
 for both `rule` and `ml` families. It also shows `latest_paper_cycle` with each validated
 strategy's signal, metric values (funding z-score or ML probability), and block reasons.
@@ -131,7 +157,18 @@ The paper loop regenerates the daily report each cycle, so `/report` has the cur
 
 ## 7. Safety boundary in production
 
-- No exchange API keys are needed or read. Do not add them to Coolify env vars.
-- The dashboard is read-only: only `GET`/`HEAD`; write methods return `405`.
-- Paper orders exist only in DuckDB. No real order code path exists.
+- Public market data needs no exchange API keys. Do not add exchange keys to Coolify env vars.
+- Set `DESK_ADMIN_TOKEN` so `/api/terminal/*` writes need `X-Desk-Token`; without it, writes
+  from behind NPM are rejected. `/api/terminal/ticket/preview` is allowed without write access.
+  `/api/status` still rejects write methods with `405`.
+- Paper orders and the simulated ticket exist only in DuckDB. Automation rules can place
+  simulated ticket orders only through `paper_ticket` on Sniper rules, under the rule's stored
+  grade, per-order USD, per-run, and per-rule per-day caps, the shared server ceiling (20 orders
+  and $5,000 all-in per UTC day), the valid-spread and fresh-quote policy, and the ticket's own
+  checks. Automation rules never send live orders.
+- The optional Alpaca live gateway is off unless `ALPACA_API_KEY`, `ALPACA_API_SECRET`,
+  `ALPACA_ENV`, and `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS` are set and the operator arms
+  the session with the exact phrase. It is limit-only, capped by `DESK_LIVE_MAX_NOTIONAL`, and
+  every armed attempt (including rejections) is audited. It is mock-tested only and not verified
+  against a funded account. Leave those variables unset for paper-only operation.
 - Optional Telegram sends notifications only when both Telegram variables are set.

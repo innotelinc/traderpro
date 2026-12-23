@@ -1,0 +1,574 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>TraderPro Terminal</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">TP</div>
+      <div>
+        <div class="brand-name">TRADERPRO <span>// TERMINAL</span></div>
+        <div class="brand-sub">Crypto · Options · Stocks · Automation</div>
+      </div>
+    </div>
+    <div class="topbar-center">
+      <span id="mode-badge" class="badge badge-paper">PAPER DEFAULT</span>
+      <span id="live-badge" class="badge badge-locked">LIVE LOCKED</span>
+      <span class="status-dot" title="Market data comes from public feeds"><i></i><span>Public data</span></span>
+    </div>
+    <div class="topbar-right">
+      <button id="token-btn" class="btn btn-ghost" type="button">Admin token</button>
+      <span id="clock" class="clock">--:--:-- UTC</span>
+      <button id="refresh-btn" class="btn btn-primary" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <aside class="sidebar">
+    <nav id="nav" aria-label="Terminal views">
+      <button class="nav-item active" data-view="overview" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/></svg>
+        <span>Overview</span>
+      </button>
+      <button class="nav-item" data-view="sniper" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10h-2a8 8 0 1 1-8-8V2zm0 4a6 6 0 1 0 6 6h-2a4 4 0 1 1-4-4V6zm0 4a2 2 0 1 0 2 2h3a5 5 0 1 0-5-5v3z"/></svg>
+        <span>Sniper</span><b id="nav-sniper-count" class="nav-count" hidden>0</b>
+      </button>
+      <button class="nav-item" data-view="markets" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l6-6 4 4 8-8v5h-2V9.4l-6 6-4-4-4.6 4.6L3 17z"/></svg>
+        <span>Markets</span>
+      </button>
+      <button class="nav-item" data-view="options" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16v2H4v-2zm2-8h3v6H6v-6zm5-5h3v11h-3V6zm5 3h3v8h-3V9z"/></svg>
+        <span>Options</span>
+      </button>
+      <button class="nav-item" data-view="automation" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10h-2a8 8 0 1 1-8-8V2zm1 4h-2v6l5 3 1-1.7-4-2.3V6z"/></svg>
+        <span>Automation</span><b id="nav-auto-count" class="nav-count" hidden>0</b>
+      </button>
+      <button class="nav-item" data-view="portfolio" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18v12H3V6zm2 2v8h14V8H5zm2 2h4v2H7v-2zm10 0h2v4h-2v-4z"/></svg>
+        <span>Portfolio</span>
+      </button>
+      <button class="nav-item" data-view="risk" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l8 4v6c0 5-3.4 8.6-8 10-4.6-1.4-8-5-8-10V6l8-4zm-1 6v6h2V8h-2zm0 8v2h2v-2h-2z"/></svg>
+        <span>Risk</span>
+      </button>
+      <button class="nav-item" data-view="research" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h11l3 3v15H5V3zm2 2v14h10V7h-2V5H7zm2 5h6v2H9v-2zm0 4h6v2H9v-2z"/></svg>
+        <span>Research</span>
+      </button>
+      <button class="nav-item" data-view="connections" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h4v2H9v2h4V7h2v4h2v2h-4v4H9v-2h2v-2H7V7zm10 2a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM5 15a2 2 0 1 1 0 4 2 2 0 0 1 0-4z"/></svg>
+        <span>Connections</span>
+      </button>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="foot-label">EXECUTION MODE</div>
+      <div id="side-mode" class="side-mode">Paper simulator</div>
+      <div id="side-live" class="foot-muted">Live broker locked</div>
+      <a href="/classic" class="foot-link">Classic desk view</a>
+    </div>
+  </aside>
+
+  <main class="main" id="main">
+    <!-- OVERVIEW -->
+    <section id="view-overview" class="view active">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">Command center</div>
+          <h1>Trading overview</h1>
+          <p class="muted">Paper books, Sniper setups, market heat, and system state from public data.</p>
+        </div>
+        <div class="head-actions">
+          <button id="ov-paper-btn" class="btn btn-ghost" type="button">Run paper cycle</button>
+          <button id="ov-scan-btn" class="btn btn-primary" type="button">Run Sniper scan</button>
+        </div>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi"><div class="kpi-label">Paper equity</div><div id="ov-equity" class="kpi-value">—</div><div id="ov-equity-sub" class="kpi-sub">Strategy account</div></div>
+        <div class="kpi"><div class="kpi-label">Day P&amp;L</div><div id="ov-daypnl" class="kpi-value">—</div><div id="ov-daypnl-sub" class="kpi-sub">Since UTC day start</div></div>
+        <div class="kpi"><div class="kpi-label">Exposure</div><div id="ov-exposure" class="kpi-value">—</div><div id="ov-exposure-sub" class="kpi-sub">Positions at mid</div></div>
+        <div class="kpi"><div class="kpi-label">Drawdown</div><div id="ov-drawdown" class="kpi-value">—</div><div id="ov-drawdown-sub" class="kpi-sub">From high-water mark</div></div>
+        <div class="kpi"><div class="kpi-label">Sniper setups</div><div id="ov-setups" class="kpi-value">—</div><div id="ov-setups-sub" class="kpi-sub">Eligible after filters</div></div>
+        <div class="kpi"><div class="kpi-label">Automation</div><div id="ov-automation" class="kpi-value">—</div><div id="ov-automation-sub" class="kpi-sub">Enabled / total rules</div></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><div><h2>Top Sniper setups</h2><p class="card-sub">Highest-graded candidates from the latest scan.</p></div><button id="ov-sniper-open" class="link-btn" type="button">Open Sniper</button></div>
+          <div id="ov-sniper" class="table-wrap"><div class="empty">Loading setups…</div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Watchlist heat</h2><p class="card-sub">Public quotes for your watchlist.</p></div><button id="ov-markets-open" class="link-btn" type="button">Open Markets</button></div>
+          <div id="ov-watch" class="heat-grid"><div class="empty">Loading watchlist…</div></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><div><h2>Paper equity</h2><p class="card-sub">Simulated strategy account curve.</p></div><span id="ov-scan-meta" class="chip chip-muted">No scan yet</span></div>
+          <canvas id="ov-equity-chart" class="chart-canvas" style="height:190px"></canvas>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Risk &amp; execution</h2><p class="card-sub">Independent risk layer and order gates.</p></div></div>
+          <div id="ov-risk" class="stack"><div class="empty">Loading risk state…</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><div><h2>Global pulse</h2><p class="card-sub">Recent stored public RSS headlines with lexicon sentiment.</p></div><button id="ov-research-open" class="link-btn" type="button">Open Research</button></div>
+        <div id="ov-news" class="news-list"><div class="empty">No stored news yet.</div></div>
+      </div>
+    </section>
+
+    <!-- SNIPER -->
+    <section id="view-sniper" class="view">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">Sniper scanner</div>
+          <h1>High-conviction setups</h1>
+          <p class="muted">Causal trend, momentum, volume, structure, spread, and volatility scoring with an ATR risk plan. Paper-only.</p>
+        </div>
+      </div>
+      <div class="card">
+        <form id="sniper-form" class="form-grid sniper-controls">
+          <div class="field"><label for="sniper-asset">Market</label>
+            <select id="sniper-asset"><option value="all">All markets</option><option value="crypto">Crypto spot</option><option value="stocks">Stocks &amp; ETFs</option><option value="options">Options underlyings</option></select>
+          </div>
+          <div class="field"><label for="sniper-timeframe">Timeframe</label>
+            <select id="sniper-timeframe"><option value="auto">Auto (crypto 1h · stocks 1d)</option><option value="15m">15m</option><option value="1h">1h</option><option value="4h">4h</option><option value="1d">1d</option></select>
+          </div>
+          <div class="field"><label for="sniper-grade">Minimum grade</label>
+            <select id="sniper-grade"><option value="55">C · 55+</option><option value="65" selected>B · 65+</option><option value="75">A · 75+</option><option value="85">A+ · 85+</option></select>
+          </div>
+          <div class="field"><label for="sniper-symbols">Symbols (optional)</label>
+            <input id="sniper-symbols" type="text" placeholder="BTC/USDT,AAPL,AAPL" autocomplete="off">
+          </div>
+          <div class="field"><label for="sniper-risk">Risk per trade %</label>
+            <input id="sniper-risk" type="number" value="1" min="0.05" max="10" step="0.05">
+          </div>
+          <div class="field"><label for="sniper-equity">Plan equity (USD)</label>
+            <input id="sniper-equity" type="number" value="100000" min="1000" step="1000">
+          </div>
+          <div class="field field-submit"><button id="sniper-scan-btn" class="btn btn-primary" type="submit">Run scan</button></div>
+        </form>
+        <div id="sniper-meta" class="meta-line"></div>
+      </div>
+      <div id="sniper-stats" class="stat-strip"></div>
+      <div id="sniper-candidates" class="setup-grid"><div class="card empty">No scan loaded yet. Run a scan or wait for the automation rule.</div></div>
+      <div class="card">
+        <div class="card-head"><div><h2>Rejected candidates</h2><p class="card-sub">Setups that failed filters, with the exact reasons.</p></div><button id="sniper-rejected-toggle" class="link-btn" type="button">Show</button></div>
+        <div id="sniper-rejected" class="table-wrap" hidden></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Scan history</h2><p class="card-sub">Recent Sniper runs, including partial feed failures.</p></div></div>
+        <div id="sniper-history" class="table-wrap"><div class="empty">No scans recorded yet.</div></div>
+      </div>
+    </section>
+
+    <!-- MARKETS -->
+    <section id="view-markets" class="view">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">Markets</div>
+          <h1>Live public markets</h1>
+          <p class="muted">Crypto spot from OKX, stocks and ETFs from public feeds. Select a row to load its chart.</p>
+        </div>
+        <div class="head-actions">
+          <button id="quotes-refresh-btn" class="btn btn-ghost" type="button">Refresh quotes</button>
+        </div>
+      </div>
+      <div class="markets-layout">
+        <div class="card markets-list-card">
+          <div class="toolbar">
+            <div class="segmented" id="quote-scope" role="group" aria-label="Market scope">
+              <button class="seg-btn active" data-scope="all" type="button">All</button>
+              <button class="seg-btn" data-scope="crypto" type="button">Crypto</button>
+              <button class="seg-btn" data-scope="stocks" type="button">Stocks &amp; ETFs</button>
+            </div>
+            <input id="market-search" class="search-input" type="search" placeholder="Search symbol…" aria-label="Search symbols">
+          </div>
+          <div id="quotes-meta" class="meta-line"></div>
+          <div class="table-wrap">
+            <table class="data-table quote-table">
+              <thead><tr><th>Symbol</th><th class="num">Price</th><th class="num">Change</th><th>Source</th><th></th></tr></thead>
+              <tbody id="quotes-body"><tr><td colspan="5"><div class="empty">Loading quotes…</div></td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card chart-card">
+          <div class="card-head">
+            <div><h2 id="chart-title">Select an instrument</h2><div id="chart-source" class="card-sub">Public chart</div></div>
+            <div class="chart-actions">
+              <div class="segmented" id="chart-timeframes" role="group" aria-label="Chart timeframe"></div>
+              <button id="chart-trade-btn" class="btn btn-ghost btn-sm" type="button">Prefill ticket</button>
+            </div>
+          </div>
+          <canvas id="price-chart" class="chart-canvas" style="height:340px"></canvas>
+          <div id="chart-stats" class="stat-strip compact"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- OPTIONS -->
+    <section id="view-options" class="view">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">Options desk</div>
+          <h1>Options chain analytics</h1>
+          <p class="muted">Crypto options from OKX and US stock options from MarketData.app with Yahoo Finance fallback. Choose an expiry for the chain. Descriptive analytics, not advice.</p>
+        </div>
+        <div class="head-actions">
+          <select id="options-underlying" aria-label="Option underlying"></select>
+          <select id="options-expiry" aria-label="Option expiry" disabled><option value="">Default expiry</option></select>
+          <button id="options-load-btn" class="btn btn-primary" type="button">Load chain</button>
+        </div>
+      </div>
+      <div id="options-meta" class="meta-line"></div>
+      <div id="options-summary" class="kpi-grid"><div class="card empty">Choose an underlying and load its option chain.</div></div>
+      <div id="options-idea" class="card idea-card" hidden></div>
+      <div class="card" id="options-chain-card" hidden>
+        <div class="card-head">
+          <div><h2>Option chain</h2><p id="options-chain-sub" class="card-sub">Near-the-money contracts for the selected expiry.</p></div>
+          <div class="segmented" id="options-side" role="group" aria-label="Option side">
+            <button class="seg-btn active" data-side="all" type="button">All</button>
+            <button class="seg-btn" data-side="call" type="button">Calls</button>
+            <button class="seg-btn" data-side="put" type="button">Puts</button>
+          </div>
+        </div>
+        <div id="options-chain" class="table-wrap"></div>
+        <div id="options-notes" class="fine-print"></div>
+      </div>
+    </section>
+
+    <!-- AUTOMATION -->
+    <section id="view-automation" class="view">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">Automation</div>
+          <h1>Rules &amp; scheduled runs</h1>
+          <p class="muted">Schedule scans, options reviews, paper cycles, report refreshes, and capped simulated ticket orders. Rules never send live orders.</p>
+        </div>
+        <div class="head-actions">
+          <button id="rule-new-btn" class="btn btn-primary" type="button">New rule</button>
+        </div>
+      </div>
+      <div id="rule-form-wrap" class="card" hidden>
+        <div class="card-head"><div><h2 id="rule-form-title">New automation rule</h2><p class="card-sub">Intervals are seconds. Minimum 30 seconds.</p></div></div>
+        <form id="rule-form" class="form-grid">
+          <input type="hidden" id="rule-id">
+          <div class="field"><label for="rule-name">Name</label><input id="rule-name" type="text" required maxlength="80" placeholder="Morning breakout scan"></div>
+          <div class="field"><label for="rule-kind">Kind</label>
+            <select id="rule-kind">
+              <option value="sniper_scan">Sniper scan</option>
+              <option value="options_scan">Options review</option>
+              <option value="paper_cycle">Paper strategy cycle</option>
+              <option value="daily_report">Report refresh</option>
+            </select>
+          </div>
+          <div class="field"><label for="rule-asset">Market scope</label>
+            <select id="rule-asset"><option value="all">All markets</option><option value="crypto">Crypto spot</option><option value="stocks">Stocks &amp; ETFs</option><option value="options">Options underlyings</option></select>
+          </div>
+          <div class="field"><label for="rule-timeframe">Timeframe</label>
+            <select id="rule-timeframe"><option value="auto">Auto</option><option value="15m">15m</option><option value="1h">1h</option><option value="4h">4h</option><option value="1d">1d</option></select>
+          </div>
+          <div class="field"><label for="rule-symbols">Symbols (optional, comma separated)</label><input id="rule-symbols" type="text" placeholder="BTC/USDT,AAPL or option underlyings"></div>
+          <div class="field"><label for="rule-interval">Interval (seconds)</label><input id="rule-interval" type="number" min="30" max="86400" value="300" required></div>
+          <div class="field check-field"><label><input id="rule-enabled" type="checkbox" checked> Enabled</label></div>
+          <div class="field check-field"><label><input id="rule-notify" type="checkbox"> Send Telegram alert when triggered</label></div>
+          <div class="field" id="rule-sniper-fields"><label for="rule-sniper-grade">Alert on grade at least</label>
+            <select id="rule-sniper-grade"><option value="A">A</option><option value="A+">A+</option><option value="B">B</option><option value="C">C</option></select>
+          </div>
+          <div class="field" id="rule-options-fields" hidden><label for="rule-options-iv">Alert when ATM IV at least</label><input id="rule-options-iv" type="number" min="0.1" max="5" step="0.05" value="0.8"></div>
+          <div class="field check-field" id="rule-paper-toggle-wrap" hidden><label><input id="rule-paper-ticket" type="checkbox"> Place simulated ticket orders</label></div>
+          <div id="rule-paper-fields" class="form-grid" hidden>
+            <div class="field"><label for="rule-paper-grade">Paper order min grade</label>
+              <select id="rule-paper-grade"><option value="A+">A+</option><option value="A" selected>A</option><option value="B">B</option><option value="C">C</option></select>
+            </div>
+            <div class="field"><label for="rule-paper-notional">Max all-in USD per order</label><input id="rule-paper-notional" type="number" min="10" max="10000" step="5" value="250"></div>
+            <div class="field"><label for="rule-paper-run">Max orders per run</label><input id="rule-paper-run" type="number" min="1" max="5" step="1" value="1"></div>
+            <div class="field"><label for="rule-paper-day">Max orders per day (this rule)</label><input id="rule-paper-day" type="number" min="1" max="20" step="1" value="2"></div>
+            <div class="fine-print" style="grid-column:1/-1">Simulated long buys of spot crypto, stocks, and ETFs only. Caps count notional plus fee. Server ceiling: 20 automation orders and $5,000 all-in per day across all rules. Fills need a valid bid/ask and a fresh quote (crypto 2 min, US quotes 30 min). The ticket still checks cash, $5 minimum size, and the 25% equity limit. Never live.</div>
+          </div>
+          <div class="field field-submit">
+            <button id="rule-cancel-btn" class="btn btn-ghost" type="button">Cancel</button>
+            <button id="rule-submit-btn" class="btn btn-primary" type="submit">Create rule</button>
+          </div>
+        </form>
+      </div>
+      <div id="automation-meta" class="meta-line"></div>
+      <div id="automation-rules" class="rule-grid"><div class="card empty">Loading automation rules…</div></div>
+      <div class="card">
+        <div class="card-head"><div><h2>Run history</h2><p class="card-sub">Append-only audit log of rule executions, including simulated paper ticket orders.</p></div></div>
+        <div id="automation-runs" class="table-wrap"><div class="empty">No automation runs recorded yet.</div></div>
+      </div>
+    </section>
+
+    <!-- PORTFOLIO -->
+    <section id="view-portfolio" class="view">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">Portfolio</div>
+          <h1>Paper books &amp; ticket</h1>
+          <p class="muted">Strategy paper account, simulated order ticket, cashflow, fills, and realized PnL.</p>
+        </div>
+        <div class="head-actions">
+          <button id="pf-paper-cycle-btn" class="btn btn-ghost" type="button">Run paper cycle</button>
+        </div>
+      </div>
+      <div class="section-title"><h2>Strategy paper account</h2><span class="chip chip-muted">Validated strategies only · simulated</span></div>
+      <div id="pf-paper-cards" class="kpi-grid"></div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><div><h2>Equity curve</h2><p class="card-sub">Simulated equity snapshots.</p></div></div>
+          <canvas id="pf-equity-chart" class="chart-canvas" style="height:190px"></canvas>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Cashflow</h2><p class="card-sub">Strategy paper vs ticket simulator.</p></div></div>
+          <div id="pf-cashflow" class="table-wrap"><div class="empty">Loading cashflow…</div></div>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><div><h2>Open paper positions</h2><p class="card-sub">Marked at mid in the risk engine.</p></div></div>
+          <div id="pf-positions" class="table-wrap"><div class="empty">No positions.</div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Recent paper orders</h2><p class="card-sub">Filled and skipped orders.</p></div></div>
+          <div id="pf-orders" class="table-wrap"><div class="empty">No orders yet.</div></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Realized paper trades</h2><p class="card-sub">Closed lots with fees and exit reasons.</p></div></div>
+        <div id="pf-trades" class="table-wrap"><div class="empty">No closed trades yet.</div></div>
+      </div>
+
+      <div class="section-title"><h2>Sim order ticket</h2><span class="chip chip-paper">Paper only · public quotes</span></div>
+      <div class="portfolio-layout">
+        <div class="stack">
+          <div id="pf-ticket-cards" class="kpi-grid compact-grid"></div>
+          <div class="card">
+            <div class="card-head"><div><h2>Ticket positions</h2><p class="card-sub">Separate from the strategy paper account.</p></div></div>
+            <div id="pf-ticket-positions" class="table-wrap"><div class="empty">No ticket positions.</div></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><div><h2>Ticket orders</h2><p class="card-sub">Market and marketable-limit fills at public top of book plus costs.</p></div></div>
+            <div id="pf-ticket-orders" class="table-wrap"><div class="empty">No ticket orders yet.</div></div>
+          </div>
+        </div>
+        <div class="card ticket-card">
+          <div class="card-head"><div><h2>Paper order ticket</h2><p class="card-sub">Buy or sell crypto spot, stocks, or ETFs. No shorting.</p></div></div>
+          <form id="ticket-form" class="stack">
+            <div class="form-grid two">
+              <div class="field"><label for="ticket-asset">Asset class</label>
+                <select id="ticket-asset"><option value="crypto">Crypto spot</option><option value="stock">Stock</option><option value="etf">ETF</option></select>
+              </div>
+              <div class="field"><label for="ticket-side">Side</label>
+                <select id="ticket-side"><option value="buy">Buy</option><option value="sell">Sell</option></select>
+              </div>
+            </div>
+            <div class="field"><label for="ticket-symbol">Symbol</label>
+              <input id="ticket-symbol" type="text" list="symbol-list" placeholder="BTC/USDT or AAPL" autocomplete="off" required>
+              <datalist id="symbol-list"></datalist>
+            </div>
+            <div class="form-grid two">
+              <div class="field"><label for="ticket-qty">Quantity</label><input id="ticket-qty" type="number" step="any" min="0" placeholder="e.g. 0.01"></div>
+              <div class="field"><label for="ticket-notional">or Notional (USD)</label><input id="ticket-notional" type="number" step="any" min="0" placeholder="e.g. 1000"></div>
+            </div>
+            <div class="form-grid two">
+              <div class="field"><label for="ticket-type">Order type</label>
+                <select id="ticket-type"><option value="market">Market</option><option value="limit">Limit</option></select>
+              </div>
+              <div class="field"><label for="ticket-limit">Limit price</label><input id="ticket-limit" type="number" step="any" min="0" placeholder="Required for limit" disabled></div>
+            </div>
+            <div class="meta-line" id="ticket-help">Market orders fill at the public ask (buy) or bid (sell) plus the configured cost model.</div>
+            <div class="btn-row">
+              <button id="ticket-preview-btn" class="btn btn-ghost" type="button">Preview order</button>
+              <button id="ticket-submit-btn" class="btn btn-primary" type="button" disabled>Submit simulated order</button>
+              <button id="ticket-reset-btn" class="btn btn-ghost" type="button">Clear</button>
+            </div>
+            <div id="ticket-preview"></div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- RISK -->
+    <section id="view-risk" class="view">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">Risk controls</div>
+          <h1>Limits, kill switch &amp; sizing</h1>
+          <p class="muted">The independent risk layer gates every strategy paper order. The calculator sizes a trade before it reaches a ticket.</p>
+        </div>
+      </div>
+      <div id="risk-policy" class="kpi-grid"><div class="card empty">Loading risk policy…</div></div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><div><h2>Latest risk decision</h2><p class="card-sub">Checks are persisted with every paper cycle.</p></div></div>
+          <div id="risk-latest" class="stack"><div class="empty">No risk decisions yet.</div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Risk events</h2><p class="card-sub">Kill switch, stale data, and missing quote events.</p></div></div>
+          <div id="risk-events" class="table-wrap"><div class="empty">No risk events recorded.</div></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Position size calculator</h2><p class="card-sub">Fixed fractional risk with a 25% maximum notional cap.</p></div></div>
+        <div class="calc-layout">
+          <div class="form-grid two">
+            <div class="field"><label for="rc-equity">Account equity (USD)</label><input id="rc-equity" type="number" value="100000" min="0" step="100"></div>
+            <div class="field"><label for="rc-risk">Risk per trade (%)</label><input id="rc-risk" type="number" value="1" min="0" max="100" step="0.05"></div>
+            <div class="field"><label for="rc-entry">Entry price</label><input id="rc-entry" type="number" value="100" min="0" step="any"></div>
+            <div class="field"><label for="rc-stop">Stop price</label><input id="rc-stop" type="number" value="97" min="0" step="any"></div>
+            <div class="field"><label for="rc-target">Target price (optional)</label><input id="rc-target" type="number" value="106" min="0" step="any"></div>
+          </div>
+          <div id="rc-out" class="calc-out"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RESEARCH -->
+    <section id="view-research" class="view">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">Research</div>
+          <h1>Strategy lab &amp; global pulse</h1>
+          <p class="muted">Holdout validations, strategy registry, experiments, stored news, and the latest Markdown report.</p>
+        </div>
+        <div class="head-actions">
+          <a class="btn btn-ghost" href="/report" target="_blank" rel="noopener">Open report</a>
+          <button id="research-report-btn" class="btn btn-primary" type="button">Load report preview</button>
+        </div>
+      </div>
+      <div id="research-stats" class="kpi-grid"><div class="card empty">Loading research state…</div></div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><div><h2>Holdout validations</h2><p class="card-sub">Latest validation per symbol and family. All gates must pass.</p></div></div>
+          <div id="research-validations" class="table-wrap"><div class="empty">No validations yet.</div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Strategy registry</h2><p class="card-sub">Validated candidates are eligible for paper trading.</p></div></div>
+          <div id="research-strategies" class="table-wrap"><div class="empty">No strategies registered.</div></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Global pulse</h2><p class="card-sub">Stored public RSS headlines with lexicon sentiment.</p></div></div>
+        <div id="research-news" class="news-list"><div class="empty">No stored news yet.</div></div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><div><h2>Market anomalies</h2><p class="card-sub">Causal volume and funding outliers from stored data.</p></div></div>
+          <div id="research-anomalies" class="table-wrap"><div class="empty">No anomalies recorded.</div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Latest report preview</h2><p class="card-sub">Loaded from /report on demand.</p></div></div>
+          <div id="research-report"><div class="empty">Click "Load report preview" to fetch the latest Markdown report.</div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CONNECTIONS -->
+    <section id="view-connections" class="view">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">Connections</div>
+          <h1>Data, brokers &amp; gates</h1>
+          <p class="muted">Public data providers are read-only. Paper execution is active. Live Alpaca routing needs server env gates and an armed session.</p>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><div><h2>Market data providers</h2><p class="card-sub">No API keys. Public endpoints with brief caching.</p></div></div>
+          <div id="conn-providers" class="stack"><div class="empty">Loading providers…</div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Admin token &amp; writes</h2><p class="card-sub">Write actions need a direct local request or the admin token.</p></div></div>
+          <div id="conn-token" class="stack"></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Execution gateways</h2><p class="card-sub">Paper is active. Live is locked by default and limit-only when unlocked.</p></div></div>
+        <div class="grid-2">
+          <div id="conn-paper" class="subcard"></div>
+          <div id="conn-live" class="subcard"><div class="empty">Loading live readiness…</div></div>
+        </div>
+        <div class="gate-actions">
+          <div class="arm-box" id="conn-arm-box">
+            <form id="conn-arm-form" class="inline-form">
+              <label for="conn-arm-phrase">Arm phrase</label>
+              <input id="conn-arm-phrase" type="text" autocomplete="off" placeholder="Type the arm phrase exactly">
+              <button id="conn-arm-btn" class="btn btn-danger" type="submit">Arm live session</button>
+            </form>
+            <button id="conn-disarm-btn" class="btn btn-ghost" type="button" hidden>Disarm session</button>
+            <button id="conn-live-test" class="btn btn-ghost" type="button">Test Alpaca connection</button>
+            <div id="conn-live-result" class="meta-line"></div>
+          </div>
+        </div>
+        <div class="live-order-wrap" id="live-order-wrap">
+          <div class="card-head"><div><h2>Live limit order ticket</h2><p class="card-sub">Only enabled when the gateway is unlocked and the session is armed. Limit orders only.</p></div><span id="live-gate-badge" class="badge badge-locked">LOCKED</span></div>
+          <form id="live-form" class="form-grid">
+            <div class="field"><label for="live-asset">Asset class</label>
+              <select id="live-asset"><option value="stock">Stock</option><option value="etf">ETF</option><option value="option">Option (OCC symbol)</option><option value="crypto">Crypto</option></select>
+            </div>
+            <div class="field"><label for="live-symbol">Broker symbol</label><input id="live-symbol" type="text" placeholder="AAPL · AAPL270115C00005000 · BTC/USD" autocomplete="off"></div>
+            <div class="field"><label for="live-side">Side</label><select id="live-side"><option value="buy">Buy</option><option value="sell">Sell</option></select></div>
+            <div class="field"><label for="live-qty">Quantity</label><input id="live-qty" type="number" step="any" min="0" placeholder="1"></div>
+            <div class="field"><label for="live-limit">Limit price (USD)</label><input id="live-limit" type="number" step="any" min="0" placeholder="Required"></div>
+            <div class="field field-submit"><button id="live-submit-btn" class="btn btn-danger" type="submit" disabled>Submit live limit order</button></div>
+          </form>
+          <div class="fine-print">Real-money orders go to Alpaca when ALPACA_ENV=live. With ALPACA_ENV=paper they go to Alpaca's paper endpoint. Keys stay in server env; the browser never sees them. This adapter was verified with mocked HTTP only, not against a funded account.</div>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><div><h2>Live execution audit</h2><p class="card-sub">Every live attempt is recorded, including rejections.</p></div></div>
+          <div id="conn-audits" class="table-wrap"><div class="empty">No live order attempts yet.</div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Telegram alerts</h2><p class="card-sub">Dry-run outbox by default.</p></div></div>
+          <div id="conn-telegram" class="stack"><div class="empty">Loading notification state…</div></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Feature map from named projects</h2><p class="card-sub">Feature-level adaptations, not copied code.</p></div></div>
+        <div id="conn-migration-note" class="fine-print"></div>
+        <div id="conn-migrations" class="table-wrap"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<div id="modal" class="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="token-title">
+    <div class="card-head"><div><h2 id="token-title">Admin token</h2><p class="card-sub">Stored in this browser tab only (sessionStorage). Never written to DuckDB or logs.</p></div><button id="token-close" class="link-btn" type="button">Close</button></div>
+    <div class="stack">
+      <div class="field"><label for="token-input">X-Desk-Token</label><input id="token-input" type="password" autocomplete="off" placeholder="Enter DESK_ADMIN_TOKEN"></div>
+      <p class="fine-print">If the server has no DESK_ADMIN_TOKEN, write actions work only from a direct loopback request. Behind a reverse proxy, set DESK_ADMIN_TOKEN and enter it here.</p>
+      <div class="btn-row">
+        <button id="token-save" class="btn btn-primary" type="button">Save token</button>
+        <button id="token-clear" class="btn btn-ghost" type="button">Clear token</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/static/terminal-base.js" defer></script>
+<script src="/static/terminal-charts.js" defer></script>
+<script src="/static/terminal-market.js" defer></script>
+<script src="/static/terminal-desk.js" defer></script>
+<script src="/static/terminal-automation.js" defer></script>
+<script src="/static/terminal-portfolio.js" defer></script>
+<script src="/static/terminal-risk.js" defer></script>
+<script src="/static/terminal-ops.js" defer></script>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

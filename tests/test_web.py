@@ -58,7 +58,8 @@ def test_healthz_and_empty_status_and_html(running_server):
     assert code == 200
     status = json.loads(body)
     assert status["mode"] == "research_and_paper_only"
-    assert "No real orders" in status["safety"]
+    assert "Paper trading is the default" in status["safety"] and "locked" in status["safety"]
+    assert status["terminal"]["ui"] == "/"
     assert status["data"]["candles"] == 0
     assert status["validations"] == {"total": 0, "passed": 0, "latest": []}
     assert status["paper"]["exists"] is False
@@ -66,10 +67,20 @@ def test_healthz_and_empty_status_and_html(running_server):
 
     code, ctype, body = _get(f"{base}/")
     assert code == 200 and "text/html" in ctype
+    assert "TraderPro Terminal" in body
+    assert "/static/terminal-base.js" in body and "/static/app.js" in body
+
+    code, ctype, body = _get(f"{base}/classic")
+    assert code == 200 and "text/html" in ctype
     assert "TraderPro crypto research desk" in body
-    assert "No real orders" in body
+    assert "Paper trading is the default" in body
     assert "No holdout validations recorded yet" in body
     assert "No daily report has been generated yet" in body
+
+    code, ctype, body = _get(f"{base}/static/terminal-base.js")
+    assert code == 200 and "javascript" in ctype and "window.TP" in body
+    code, ctype, body = _get(f"{base}/static/app.css")
+    assert code == 200 and "text/css" in ctype and "--bg" in body
 
     code, _, body = _get(f"{base}/report")
     assert code == 404 and "no report available" in body
@@ -129,10 +140,39 @@ def test_status_and_report_reflect_stored_rule_and_ml_validations(running_server
     assert latest[0]["ml_model_id"] == "ml_test_artifact"
     assert status["latest_report"]["report_date"] == report["report_date"]
 
-    code, _, html_body = _get(f"{base}/")
+    code, _, html_body = _get(f"{base}/classic")
     assert code == 200
     assert rule_sid in html_body and ml_sid in html_body
     assert "PASS" in html_body and "FAIL" in html_body
     assert "Family" in html_body
     assert "<td>RULE</td>" in html_body and "<td>ML</td>" in html_body
     assert "<pre class=\"report\">" in html_body
+
+
+def test_terminal_summary_and_live_status(running_server):
+    base, _, _ = running_server
+    code, _, body = _get(f"{base}/api/terminal/summary")
+    assert code == 200
+    summary = json.loads(body)
+    for key in (
+        "mode", "write_access", "paper", "ticket", "latest_scan", "automation",
+        "risk", "live", "connections", "watchlist", "validations", "news", "sniper",
+    ):
+        assert key in summary, key
+    assert summary["mode"] == "paper_default_live_gated"
+    assert summary["write_access"]["allowed"] is True
+    assert summary["live"]["armed"] is False
+    assert summary["live"]["submit_unlocked"] is False
+    assert summary["automation"]["total"] >= 4
+    assert len(summary["watchlist"]) >= 1
+
+    code, _, body = _get(f"{base}/api/terminal/live/status")
+    assert code == 200
+    live = json.loads(body)["live"]
+    assert live["armed"] is False and live["submit_unlocked"] is False
+    assert live["arm_phrase"] == "ARM LIVE TRADING"
+
+    code, _, body = _get(f"{base}/api/terminal/research")
+    assert code == 200
+    research = json.loads(body)
+    assert "migrations" in research and len(research["migrations"]) == 14

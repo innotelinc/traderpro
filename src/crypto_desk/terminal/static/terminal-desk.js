@@ -1,0 +1,450 @@
+/* TraderPro Terminal: markets (quotes + chart) and options views. */
+(() => {
+  'use strict';
+  const TP = window.TP;
+  const {
+    $, $$, esc, num, api, toast, state, withBusy, showView,
+    fmtNum, fmtPrice, fmtPct, fmtCompact, fmtTs, fmtShortTs, fmtDate, fmtVolPts, fmtGreek,
+    kpiCard, statPill, assetClassLabel,
+  } = TP;
+
+  const SYMBOL_HINTS = [
+    'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'XRP/USDT', 'BNB/USDT', 'DOGE/USDT', 'ADA/USDT', 'AVAX/USDT',
+    'AAPL', 'MSFT', 'NVDA', 'TSLA', 'AMZN', 'GOOGL', 'META', 'SPY', 'QQQ', 'IWM', 'DIA',
+  ];
+
+  function updateSymbolList() {
+    const list = $('#symbol-list');
+    if (!list) return;
+    const set = new Set(SYMBOL_HINTS);
+    (state.markets.quotes || []).forEach((q) => set.add(q.symbol));
+    ((state.summary && state.summary.watchlist) || []).forEach((w) => set.add(w.symbol));
+    list.innerHTML = Array.from(set).map((s) => '<option value="' + esc(s) + '"></option>').join('');
+  }
+
+  // ================================================================ markets
+  function normalizeChartClass(assetClass) {
+    const cls = String(assetClass || '').toLowerCase();
+    if (cls === 'crypto') return 'crypto';
+    if (cls === 'etf') return 'etf';
+    return 'stock';
+  }
+
+  function timeframesFor(cls) {
+    return cls === 'crypto' ? ['15m', '1h', '4h', '1d'] : ['15m', '1h', '1d'];
+  }
+
+  async function enterMarkets() {
+    const m = state.markets;
+    const pick = state.marketPick;
+    state.marketPick = null;
+    if (pick) { m.scope = 'all'; m.chartSymbol = null; }
+    await loadQuotes(pick);
+  }
+
+  async function loadQuotes(pick) {
+    const m = state.markets;
+    const body = $('#quotes-body');
+    if (body) body.innerHTML = '<tr><td colspan="5"><div class="empty">Loading quotes…</div></td></tr>';
+    try {
+      const res = await api('/api/terminal/quotes?asset_class=' + encodeURIComponent(m.scope));
+      m.quotes = res.quotes || [];
+      m.errors = res.errors || [];
+      m.asOf = res.as_of;
+    } catch (err) {
+      m.quotes = [];
+      m.errors = [{ symbol: '*', error: err.message }];
+      m.asOf = null;
+    }
+    updateSymbolList();
+    if (pick) {
+      const q = m.quotes.find((x) => x.symbol === pick.symbol);
+      selectChart(pick.symbol, (q && q.asset_class) || pick.asset_class, (q && q.name) || pick.name || '');
+    } else if (!m.chartSymbol) {
+      const q = m.quotes.find((x) => x.symbol === 'BTC/USDT') || m.quotes[0];
+      if (q) selectChart(q.symbol, q.asset_class, q.name || '');
+      else renderQuotes();
+    } else {
+      renderQuotes();
+    }
+  }
+
+  function renderChartTimeframes(tfs) {
+    const wrap = $('#chart-timeframes');
+    if (!wrap) return;
+    const m = state.markets;
+    wrap.innerHTML = tfs.map((tf) => '<button class="seg-btn ' + (m.timeframe === tf ? 'active' : '') + '" type="button" data-tf="' + esc(tf) + '">' + esc(tf.toUpperCase()) + '</button>').join('');
+  }
+
+  function selectChart(symbol, assetClass, name) {
+    const m = state.markets;
+    const cls = normalizeChartClass(assetClass);
+    m.chartSymbol = symbol;
+    m.chartClass = cls;
+    m.chartName = name || '';
+    const tfs = timeframesFor(cls);
+    if (!tfs.includes(m.timeframe)) m.timeframe = cls === 'crypto' ? '1h' : '1d';
+    renderChartTimeframes(tfs);
+    renderQuotes();
+    loadChart();
+  }
+
+  async function loadChart() {
+    const m = state.markets;
+    if (!m.chartSymbol) return;
+    const symbol = m.chartSymbol, cls = m.chartClass, tf = m.timeframe;
+    const key = symbol + '|' + cls + '|' + tf;
+    m.chartKey = key;
+    const title = $('#chart-title');
+    if (title) title.textContent = symbol + (m.chartName ? ' · ' + m.chartName : '');
+    const src = $('#chart-source');
+    if (src) src.textContent = 'Loading chart…';
+    try {
+      const chart = await api('/api/terminal/chart?symbol=' + encodeURIComponent(symbol) + '&asset_class=' + encodeURIComponent(cls) + '&timeframe=' + encodeURIComponent(tf));
+      if (m.chartKey !== key) return;
+      m.chart = chart;
+      renderChart();
+      renderQuotes();
+    } catch (err) {
+      if (m.chartKey !== key) return;
+      m.chart = null;
+      if (src) src.textContent = err.message;
+      const stats = $('#chart-stats');
+      if (stats) stats.innerHTML = '';
+      TP.drawEmpty($('#price-chart'), 'Chart unavailable');
+      toast(err.message, 'err');
+    }
+  }
+
+  function renderChart() {
+    const m = state.markets;
+    const chart = m.chart;
+    const canvas = $('#price-chart');
+    if (!chart) {
+      TP.drawEmpty(canvas, 'Select an instrument');
+      return;
+    }
+    const title = $('#chart-title');
+    if (title) title.textContent = chart.symbol + (m.chartName ? ' · ' + m.chartName : '');
+    const src = $('#chart-source');
+    if (src) src.textContent = (chart.source || 'public') + ' · ' + String(chart.timeframe || '').toUpperCase() + ' · ' + ((chart.bars || []).length) + ' closed bars · public data';
+    TP.drawCandles(canvas, chart);
+    const s = chart.summary || {};
+    const chg = num(s.change_pct);
+    const stats = [
+      statPill('Last', fmtPrice(s.price)),
+      statPill('Change', fmtPct(chg, 2, true), chg === null ? '' : chg > 0 ? 'pos' : chg < 0 ? 'neg' : ''),
+      statPill('RSI 14', fmtNum(s.rsi, 1)),
+      statPill('ATR', fmtPct(s.atr_pct, 2, false)),
+      statPill('SMA20', fmtPrice(s.sma20)),
+      statPill('SMA50', fmtPrice(s.sma50)),
+      statPill('Vol ratio', fmtNum(s.vol_ratio, 2) + 'x'),
+      statPill('Bars', fmtNum(s.n_bars, 0)),
+      '<span class="chip chip-cyan">SMA20</span>',
+      '<span class="chip chip-paper">SMA50</span>',
+    ];
+    const statsEl = $('#chart-stats');
+    if (statsEl) statsEl.innerHTML = stats.join('');
+  }
+
+  function renderQuotes() {
+    const m = state.markets;
+    const query = String(m.search || '').trim().toLowerCase();
+    const rows = (m.quotes || []).filter((q) => !query || q.symbol.toLowerCase().includes(query) || String(q.name || '').toLowerCase().includes(query));
+    const body = $('#quotes-body');
+    if (body) {
+      if (!rows.length) {
+        body.innerHTML = '<tr><td colspan="5"><div class="empty">' + (m.quotes.length ? 'No symbols match the search.' : 'No quotes returned for this scope.') + '</div></td></tr>';
+      } else {
+        body.innerHTML = rows.map((q) => {
+          const chg = num(q.change_pct);
+          const cls = chg === null ? '' : chg > 0 ? 'change-up' : chg < 0 ? 'change-down' : '';
+          const selected = m.chartSymbol === q.symbol;
+          return '<tr class="clickable ' + (selected ? 'selected' : '') + '" data-quote-symbol="' + esc(q.symbol) + '" data-quote-class="' + esc(q.asset_class) + '" data-quote-name="' + esc(q.name || '') + '">' +
+            '<td><div class="sym-cell"><strong>' + esc(q.symbol) + '</strong><span>' + esc(q.name || '') + '</span></div></td>' +
+            '<td class="num">' + esc(fmtPrice(q.price)) + '</td>' +
+            '<td class="num ' + cls + '">' + esc(fmtPct(chg, 2, true)) + '</td>' +
+            '<td><span class="chip chip-muted">' + esc(q.source || '') + '</span>' + (q.delayed ? ' <span class="chip chip-paper">delayed</span>' : '') + '</td>' +
+            '<td><button class="star-btn ' + (q.watched ? 'on' : '') + '" type="button" data-star-symbol="' + esc(q.symbol) + '" title="' + (q.watched ? 'Remove from watchlist' : 'Add to watchlist') + '" aria-label="Toggle watchlist">' + (q.watched ? '★' : '☆') + '</button></td></tr>';
+        }).join('');
+      }
+    }
+    const meta = $('#quotes-meta');
+    if (meta) {
+      const errs = m.errors || [];
+      let text = rows.length + ' of ' + (m.quotes || []).length + ' quote(s)' + (m.asOf ? ' · fetched ' + fmtTs(m.asOf) : '');
+      if (errs.length) {
+        text += ' · ' + errs.length + ' feed issue(s): ' + errs.slice(0, 2).map((e) => (e.symbol ? e.symbol + ': ' : '') + (e.error || 'error')).join('; ');
+      }
+      meta.textContent = text;
+    }
+    $$('#quote-scope .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.scope === m.scope));
+    updateSymbolList();
+  }
+
+  async function toggleWatch(quote) {
+    try {
+      if (quote.watched) {
+        await api('/api/terminal/watchlist?symbol=' + encodeURIComponent(quote.symbol) + '&asset_class=' + encodeURIComponent(quote.asset_class), { method: 'DELETE' });
+        quote.watched = false;
+        toast(quote.symbol + ' removed from watchlist.', 'ok');
+      } else {
+        await api('/api/terminal/watchlist', { method: 'POST', body: { symbol: quote.symbol, asset_class: quote.asset_class } });
+        quote.watched = true;
+        toast(quote.symbol + ' added to watchlist.', 'ok');
+      }
+      renderQuotes();
+      TP.reloadSummary().catch(() => {});
+    } catch (err) { toast(err.message, 'err'); }
+  }
+
+  function ticketFromChart() {
+    const m = state.markets;
+    if (!m.chartSymbol) { toast('Select an instrument first.', 'err'); return; }
+    if (typeof TP.prefillTicket === 'function') {
+      TP.prefillTicket({ symbol: m.chartSymbol, asset_class: m.chartClass, side: 'buy' });
+    }
+  }
+
+  // ================================================================ options
+  async function enterOptions() {
+    const o = state.options;
+    const sel = $('#options-underlying');
+    if (!o.loaded) {
+      try {
+        const res = await api('/api/terminal/options/underlyings');
+        o.list = res.underlyings || [];
+        if (sel) {
+          sel.innerHTML = o.list.map((u) => '<option value="' + esc(u.symbol) + '">' + esc(u.symbol) + ' · ' + esc(u.name) + ' · ' + esc(u.asset_class === 'crypto_option' ? 'crypto options' : 'US options') + '</option>').join('');
+        }
+        o.loaded = true;
+      } catch (err) { toast(err.message, 'err'); }
+    }
+    if (o.pending) { o.current = o.pending; o.pending = null; o.expiration = null; }
+    if (!o.current) {
+      const first = o.list.find((u) => u.symbol === 'BTC-USD') || o.list[0];
+      o.current = first ? first.symbol : null;
+    }
+    if (sel && o.current) sel.value = o.current;
+    if (o.current) await fetchOptions(o.current, o.expiration);
+    else if (o.data) renderOptions();
+  }
+
+  function renderExpiryPicker(data) {
+    const sel = $('#options-expiry');
+    const o = state.options;
+    if (!sel) return;
+    const incoming = data && Array.isArray(data.expirations) && data.expirations.length ? data.expirations : null;
+    const list = incoming || o.expirations || [];
+    if (incoming) o.expirations = incoming.slice();
+    const selected = data && data.expiration ? fmtDate(data.expiration) : (o.expiration || '');
+    const seen = new Set();
+    const opts = ['<option value="">Default expiry</option>'];
+    list.forEach((ts) => {
+      const value = fmtDate(ts);
+      if (!value || value === '—' || seen.has(value)) return;
+      seen.add(value);
+      const days = Math.max(0, Math.ceil((Number(ts) - Date.now()) / 86400000));
+      opts.push('<option value="' + esc(value) + '">' + esc(value) + ' · ' + days + 'd</option>');
+    });
+    if (selected && selected !== '—' && !seen.has(selected)) {
+      seen.add(selected);
+      opts.push('<option value="' + esc(selected) + '">' + esc(selected) + '</option>');
+    }
+    sel.innerHTML = opts.join('');
+    sel.disabled = list.length === 0;
+    sel.value = selected && seen.has(selected) ? selected : '';
+  }
+
+  async function fetchOptions(symbol, expiration) {
+    const o = state.options;
+    const requested = symbol;
+    const exp = expiration === undefined ? (o.expiration || null) : (expiration || null);
+    o.current = symbol;
+    o.expiration = exp;
+    const key = symbol + '|' + (exp || '');
+    o.reqKey = key;
+    const meta = $('#options-meta');
+    if (meta) meta.textContent = 'Loading option chain for ' + symbol + (exp ? ' · expiry ' + exp : '') + '…';
+    try {
+      const url = '/api/terminal/options?underlying=' + encodeURIComponent(symbol) +
+        (exp ? '&expiration=' + encodeURIComponent(exp) : '');
+      const data = await api(url);
+      if (o.reqKey !== key) return;
+      o.data = data;
+      o.expiration = data && data.expiration ? fmtDate(data.expiration) : exp;
+      renderOptions();
+    } catch (err) {
+      if (o.reqKey !== key) return;
+      o.data = { underlying: symbol, error: err.message, contracts: [], tags: [] };
+      renderOptions();
+    }
+  }
+
+  function renderOptions() {
+    const o = state.options;
+    const d = o.data;
+    const meta = $('#options-meta');
+    const summaryEl = $('#options-summary');
+    const ideaEl = $('#options-idea');
+    const cardEl = $('#options-chain-card');
+    if (!d) {
+      if (meta) meta.textContent = '';
+      if (summaryEl) summaryEl.innerHTML = '<div class="card empty">Choose an underlying and load its option chain.</div>';
+      if (ideaEl) ideaEl.hidden = true;
+      if (cardEl) cardEl.hidden = true;
+      return;
+    }
+    const srcLabel = d.source ? String(d.source) : 'public';
+    const clsLabel = assetClassLabel(d.asset_class || '');
+    if (d.error) {
+      renderExpiryPicker(d);
+      if (meta) meta.innerHTML = '<span class="chip chip-red">' + esc(clsLabel) + '</span> <span class="chip chip-muted">' + esc(srcLabel) + '</span> · ' + esc(d.underlying || o.current || '') + ' · data unavailable';
+      if (summaryEl) summaryEl.innerHTML = '<div class="card empty">Option chain unavailable: ' + esc(d.error) + '</div>';
+      if (ideaEl) ideaEl.hidden = true;
+      if (cardEl) cardEl.hidden = true;
+      return;
+    }
+    renderExpiryPicker(d);
+    if (meta) {
+      meta.innerHTML = '<span class="chip chip-cyan">' + esc(clsLabel) + '</span> <span class="chip chip-muted">' + esc(srcLabel) + '</span>' +
+        (d.delayed ? ' <span class="chip chip-paper">delayed</span>' : '') +
+        ' · ' + esc(d.underlying || o.current || '') + ' · Expiry ' + esc(fmtDate(d.expiration)) + ' · DTE ' + esc(fmtNum(d.dte, 0)) +
+        (d.data_ts ? ' · data ' + esc(fmtTs(d.data_ts)) : '');
+    }
+    const hasPcrOi = d.pcr_oi !== null && d.pcr_oi !== undefined;
+    const pcr = hasPcrOi ? d.pcr_oi : d.pcr_volume;
+    const pcrBasis = hasPcrOi ? 'open interest' : (d.pcr_volume !== null && d.pcr_volume !== undefined ? 'volume' : 'unavailable');
+    const em = num(d.expected_move);
+    const cards = [
+      kpiCard('Spot', fmtPrice(d.spot), 'Underlying reference'),
+      kpiCard('ATM IV', fmtPct(d.atm_iv, 1, false), 'Nearest strike implied volatility'),
+      kpiCard('Expected move', em === null ? '—' : '±' + fmtPrice(em), fmtPct(d.expected_move_pct, 1, false) + ' of spot over ' + (d.dte !== null && d.dte !== undefined ? d.dte + ' day(s)' : 'expiry')),
+      kpiCard('Put / call', pcr === null || pcr === undefined ? '—' : fmtNum(pcr, 2), 'Basis: ' + pcrBasis),
+      kpiCard('25d skew', d.skew === null || d.skew === undefined ? '—' : fmtVolPts(d.skew), d.skew_basis ? 'Basis: ' + d.skew_basis + ' (put IV minus call IV)' : 'Put IV minus call IV'),
+      kpiCard('Max pain', fmtPrice(d.max_pain), d.max_pain_basis ? 'From ' + String(d.max_pain_basis).replace(/_/g, ' ') : 'Lowest total payout strike'),
+      kpiCard('Open interest', d.total_oi === null || d.total_oi === undefined ? '—' : fmtCompact(d.total_oi), 'Calls ' + fmtCompact(d.call_oi) + ' · Puts ' + fmtCompact(d.put_oi)),
+      kpiCard('Volume', fmtCompact(d.total_volume), 'Calls ' + fmtCompact(d.call_volume) + ' · Puts ' + fmtCompact(d.put_volume)),
+    ];
+    if (summaryEl) summaryEl.innerHTML = cards.join('');
+    if (ideaEl) {
+      const tags = (d.tags || []).map((t) => '<span class="chip chip-violet">' + esc(t) + '</span>').join('');
+      ideaEl.innerHTML = '<div class="idea-title">' + esc(d.idea || 'Options read') + '</div>' +
+        (tags ? '<div class="chips">' + tags + '</div>' : '') +
+        '<div class="idea-detail">' + esc(d.idea_detail || '') + '</div>';
+      ideaEl.hidden = false;
+    }
+    if (cardEl) cardEl.hidden = false;
+    renderOptionsChain();
+    const notes = $('#options-notes');
+    if (notes) notes.textContent = (d.notes ? d.notes + ' ' : '') + 'Descriptive analytics from public quotes. Not investment advice; verify liquidity and contract terms with your broker.';
+  }
+
+  function renderOptionsChain() {
+    const o = state.options;
+    const d = o.data;
+    if (!d || d.error) return;
+    const side = o.side || 'all';
+    const contracts = (d.contracts || []).filter((c) => side === 'all' || c.side === side);
+    $$('#options-side .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.side === side));
+    const sub = $('#options-chain-sub');
+    if (sub) sub.textContent = contracts.length + ' near-the-money contract(s) · premium unit: ' + (d.premium_unit || 'quote currency');
+    const wrap = $('#options-chain');
+    if (!wrap) return;
+    if (!contracts.length) {
+      wrap.innerHTML = '<div class="empty">No contracts match this filter.</div>';
+      return;
+    }
+    const head = '<thead><tr><th>Contract</th><th>Side</th><th class="num">Strike</th><th class="num">Bid</th><th class="num">Ask</th><th class="num">Mid</th><th class="num">IV</th><th class="num">Delta</th><th class="num">Gamma</th><th class="num">Theta</th><th class="num">Vega</th><th class="num">Volume</th><th class="num">OI</th></tr></thead>';
+    const rows = contracts.map((c) => '<tr>' +
+      '<td class="contract-cell" title="' + esc(c.contract) + '">' + esc(c.contract) + '</td>' +
+      '<td class="option-side-' + (c.side === 'put' ? 'put' : 'call') + '">' + esc(c.side || '') + '</td>' +
+      '<td class="num">' + esc(fmtPrice(c.strike)) + '</td>' +
+      '<td class="num">' + esc(fmtPrice(c.bid)) + '</td>' +
+      '<td class="num">' + esc(fmtPrice(c.ask)) + '</td>' +
+      '<td class="num">' + esc(fmtPrice(c.mid)) + '</td>' +
+      '<td class="num">' + esc(fmtPct(c.iv, 1, false)) + '</td>' +
+      '<td class="num">' + esc(fmtGreek(c.delta, 3)) + '</td>' +
+      '<td class="num">' + esc(fmtGreek(c.gamma, 4)) + '</td>' +
+      '<td class="num">' + esc(fmtGreek(c.theta, 4)) + '</td>' +
+      '<td class="num">' + esc(fmtGreek(c.vega, 4)) + '</td>' +
+      '<td class="num">' + esc(fmtCompact(c.volume)) + '</td>' +
+      '<td class="num">' + (c.open_interest === null || c.open_interest === undefined ? '—' : esc(fmtCompact(c.open_interest))) + '</td></tr>').join('');
+    wrap.innerHTML = '<table class="data-table">' + head + '<tbody>' + rows + '</tbody></table>';
+  }
+
+  function bindDeskEvents() {
+    const scopeWrap = $('#quote-scope');
+    if (scopeWrap) scopeWrap.addEventListener('click', (event) => {
+      const btn = event.target.closest('.seg-btn');
+      if (!btn) return;
+      state.markets.scope = btn.dataset.scope || 'all';
+      loadQuotes();
+    });
+    const search = $('#market-search');
+    if (search) search.addEventListener('input', () => { state.markets.search = search.value || ''; renderQuotes(); });
+    const refreshBtn = $('#quotes-refresh-btn');
+    if (refreshBtn) refreshBtn.addEventListener('click', () => {
+      withBusy(refreshBtn, 'Refreshing…', () => loadQuotes());
+    });
+    const body = $('#quotes-body');
+    if (body) body.addEventListener('click', (event) => {
+      const star = event.target.closest('[data-star-symbol]');
+      if (star) {
+        event.stopPropagation();
+        const q = state.markets.quotes.find((x) => x.symbol === star.dataset.starSymbol);
+        if (q) toggleWatch(q);
+        return;
+      }
+      const row = event.target.closest('tr[data-quote-symbol]');
+      if (row) selectChart(row.dataset.quoteSymbol, row.dataset.quoteClass, row.dataset.quoteName || '');
+    });
+    const tfWrap = $('#chart-timeframes');
+    if (tfWrap) tfWrap.addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-tf]');
+      if (!btn) return;
+      const m = state.markets;
+      m.timeframe = btn.dataset.tf;
+      renderChartTimeframes(timeframesFor(m.chartClass));
+      loadChart();
+    });
+    const tradeBtn = $('#chart-trade-btn');
+    if (tradeBtn) tradeBtn.addEventListener('click', ticketFromChart);
+
+    const optLoad = $('#options-load-btn');
+    if (optLoad) optLoad.addEventListener('click', () => {
+      const sel = $('#options-underlying');
+      const expSel = $('#options-expiry');
+      if (sel && sel.value) fetchOptions(sel.value, expSel ? (expSel.value || null) : undefined);
+    });
+    const optSel = $('#options-underlying');
+    if (optSel) optSel.addEventListener('change', () => {
+      state.options.expiration = null;
+      const expSel = $('#options-expiry');
+      if (expSel) expSel.value = '';
+      if (optSel.value) fetchOptions(optSel.value, null);
+    });
+    const expSel = $('#options-expiry');
+    if (expSel) expSel.addEventListener('change', () => {
+      const o = state.options;
+      if (o.current) fetchOptions(o.current, expSel.value || null);
+    });
+    const sideWrap = $('#options-side');
+    if (sideWrap) sideWrap.addEventListener('click', (event) => {
+      const btn = event.target.closest('.seg-btn');
+      if (!btn) return;
+      state.options.side = btn.dataset.side || 'all';
+      renderOptionsChain();
+    });
+  }
+
+  TP.enterMarkets = enterMarkets;
+  TP.loadQuotes = loadQuotes;
+  TP.selectChart = selectChart;
+  TP.renderQuotes = renderQuotes;
+  TP.updateSymbolList = updateSymbolList;
+  TP.enterOptions = enterOptions;
+  TP.fetchOptions = fetchOptions;
+  TP.renderOptions = renderOptions;
+  TP.bindDeskEvents = bindDeskEvents;
+})();
