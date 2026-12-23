@@ -600,6 +600,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         q1("symbol", "") or "",
                         q1("asset_class", "crypto") or "crypto",
                         q1("timeframe", "1d") or "1d",
+                        fee_bps=q1("fee_bps"),
+                        slippage_bps=q1("slippage_bps"),
+                        cost_bps=q1("cost_bps"),
                     ),
                     head_only=head_only,
                 )
@@ -618,6 +621,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif path == "/api/terminal/live/overview":
                 refreshFlag = str(q1("refresh", "") or "").strip().lower() in {"1", "true", "yes"}
                 self._json(200, app.api.live_overview(refresh=refreshFlag), head_only=head_only)
+            elif path == "/api/terminal/live/reconciliation":
+                self._json(200, app.api.live_reconciliation(), head_only=head_only)
             elif path == "/api/terminal/live/status":
                 self._json(200, {"live": app.api._readiness()}, head_only=head_only)
             else:
@@ -676,6 +681,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     result = api.live_test()
                 elif path == "/api/terminal/live/order":
                     result = api.live_order(body)
+                elif path == "/api/terminal/live/reconcile":
+                    result = api.live_reconcile()
+                elif path == "/api/terminal/research/promote":
+                    result = api.promote_research(body)
                 else:
                     raise ApiError(404, "not found")
             elif method == "PATCH":

@@ -34,8 +34,8 @@ JSON status is `/api/status`; raw latest report is `/report`.
 Without Docker: `uv run desk serve --port 8000 --include-ml` (uses the local `data/` and
 `reports/`).
 
-The container starts the terminal server, a continuous paper-trading loop, and the automation
-rule loop (`desk serve --include-ml --paper-interval 300 --paper-refresh-days 3`). The paper
+The container starts the terminal server, a continuous paper-trading loop, the automation
+rule loop, and the read-only Public.com reconciliation loop (`desk serve --include-ml --paper-interval 300 --paper-refresh-days 3`). The reconciliation loop only reads the portfolio snapshot; it never submits, cancels, or changes an order and never enables live routing. It syncs positions, open orders, fills, cash, and credential health into Live and Portfolio, with stale-data and drift warnings. The paper
 loop runs one cycle every 300 seconds and refreshes a 3-day public candle window before each
 cycle. Automation rules are seeded on first start; the enabled defaults are "Sniper scan - all
 markets" every 300 seconds and "Sniper paper execution" every 900 seconds. The paper execution
@@ -66,6 +66,13 @@ Environment variables:
 | `ALPACA_ENV` | `paper` | `paper` or `live` when the Alpaca gateway is selected. |
 | `DESK_LIVE_TRADING` | unset | Must be `I_UNDERSTAND_REAL_ORDERS` to unlock live order submission. |
 | `DESK_LIVE_MAX_NOTIONAL` | `5000` | Server-side USD notional cap for one live order (options use 100x; clamped to 10 through 10,000,000). |
+| `DESK_LIVE_DAILY_MAX_NOTIONAL` | `5000` | Server-side USD notional cap across submitted live orders per UTC day (clamped to 10 through 10,000,000). |
+| `DESK_LIVE_MAX_ORDERS_PER_DAY` | `10` | Maximum submitted/unknown live orders per UTC day in the same execution mode (1 through 1000). |
+| `DESK_LIVE_SYMBOL_COOLDOWN_SECONDS` | `120` | Per-symbol cooldown after a submitted/unknown live order (0 through 86,400; 0 disables). |
+| `DESK_LIVE_OPTIONS_MAX_LOSS` | `500` | Defined-risk USD max loss cap for long single-leg option orders and option affordability budget (1 through 1,000,000). |
+| `DESK_LIVE_OPTIONS_MAX_CONTRACTS` | `10` | Maximum contracts per single-leg option order (1 through 1000). |
+| `DESK_LIVE_SYNC_INTERVAL_SECONDS` | `60` | Read-only Public.com reconciliation sync interval in seconds (10 through 3600). |
+| `DESK_LIVE_SYNC_STALE_SECONDS` | `180` | Age after which a reconciliation snapshot is stale and warns (30 through 14400). |
 | `DESK_TICKET_PROTECTIONS` | `1` (on) | Set `0`, `off`, or `false` to disable all sim-ticket buy protections (cooldown, losing-close lock, daily loss lock). |
 | `DESK_TICKET_COOLDOWN_MINUTES` | `60` | Per-symbol sim-ticket buy cooldown after a losing sell fill; `0` disables it (0 to 1440). |
 | `DESK_TICKET_MAX_LOSING_CLOSES_PER_DAY` | `3` | Sim-ticket losing-close lock on new buys until the next UTC day; `0` disables it (0 to 100). |
@@ -151,7 +158,21 @@ for `trader.innotel.tech`.
 
 Run the offline UI browser check before deploy: `node scripts/browser_check.mjs` (needs Node 22+
 and Chrome or Edge; it starts a temporary local server with fake providers and checks the
-Options expiry picker, Automation paper-order form layout, and admin token flow).
+Options expiry picker, Automation paper-order form layout, admin token flow, walk-forward
+Research Lab gates and paper promotion, read-only Live/Portfolio reconciliation, option
+affordability prefill, and mobile layout). GitHub Actions runs the tests, JS checks, browser
+check, and a local deploy smoke on every push/PR.
+
+After the Coolify redeploy finishes, run the read-only post-deploy smoke gate:
+
+```bash
+python scripts/deploy_smoke.py --base-url https://trader.innotel.tech
+```
+
+It sends GET requests only (no live orders, no secrets printed) and checks `/healthz`,
+`/api/status`, `/api/terminal/summary`, `/api/terminal/portfolio` (read-only reconciliation),
+`/api/terminal/live/overview`, `/api/terminal/live/reconciliation`, `/api/terminal/research`,
+and the new terminal HTML markers.
 
 ```bash
 curl -sS https://trader.innotel.tech/healthz

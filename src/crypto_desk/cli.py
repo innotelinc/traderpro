@@ -628,6 +628,27 @@ def _cmd_serve(args, settings: Settings, db: Database) -> int:
         ).start()
         print("Automation loop started (scheduled scans, alerts, and capped simulated paper ticket orders; no live orders).", flush=True)
 
+    stop_live_sync = threading.Event()
+    try:
+        from .terminal.live import gateway_from_env
+        from .terminal.live_sync import reconciliation_loop
+
+        live_gateway = gateway_from_env()
+        threading.Thread(
+            target=reconciliation_loop,
+            args=(settings, db, live_gateway),
+            kwargs={
+                "stop_event": stop_live_sync,
+                "poll_seconds": max(5.0, min(30.0, float(settings.live_sync_interval_seconds) / 2.0)),
+                "log": lambda message: print(message, flush=True),
+            },
+            name="desk-live-reconciliation",
+            daemon=True,
+        ).start()
+        print("Read-only live reconciliation loop started (positions, open orders, fills, cash, credential health; no live orders).", flush=True)
+    except Exception as exc:  # noqa: BLE001 - keep the dashboard available if the sync loop fails
+        print(f"live reconciliation loop warning: {type(exc).__name__}: {exc}", flush=True)
+
     server = create_server(settings, host=host, port=port, db=db, providers=providers)
     print(f"TraderPro Terminal: http://{host}:{port}/ (health: /healthz, status: /api/status, classic: /classic)", flush=True)
     if schedule_at:
@@ -638,6 +659,7 @@ def _cmd_serve(args, settings: Settings, db: Database) -> int:
         print("Dashboard stopped by user.")
     finally:
         stop_automation.set()
+        stop_live_sync.set()
         server.server_close()
     return 0
 

@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      smoke_url:
+        description: Deployed URL for the read-only post-deploy smoke check
+        required: false
+        default: https://trader.innotel.tech
+
+jobs:
+  test-and-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: Install dependencies
+        run: uv sync --extra dev
+      - name: Run test suite
+        run: uv run pytest -q
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check terminal JavaScript syntax
+        run: |
+          for f in src/crypto_desk/terminal/static/*.js; do node --check "$f"; done
+      - uses: browser-actions/setup-chrome@v1
+        id: chrome
+      - name: Run offline UI browser check
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/browser_check.mjs
+      - name: Run local deploy smoke gate
+        env:
+          DESK_DATA_DIR: ${{ runner.temp }}/traderpro-data
+          DESK_REPORT_DIR: ${{ runner.temp }}/traderpro-reports
+        run: |
+          uv run desk init
+          uv run desk serve --port 8011 --no-automation > "$RUNNER_TEMP/desk-smoke.log" 2>&1 &
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8011/healthz > /dev/null; then break; fi
+            sleep 1
+          done
+          uv run python scripts/deploy_smoke.py --base-url http://127.0.0.1:8011
+
+  production-smoke:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run read-only post-deploy smoke check
+        run: python scripts/deploy_smoke.py --base-url "${{ github.event.inputs.smoke_url }}"

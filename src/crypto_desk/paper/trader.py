@@ -228,9 +228,46 @@ class PaperTrader:
         return frame
 
     def _resolve_strategy(
-        self, symbol: str, positions: dict[str, dict[str, Any]]
+        self,
+        symbol: str,
+        positions: dict[str, dict[str, Any]],
+        *,
+        strategy_id: str | None = None,
     ) -> tuple[StrategySpec | None, dict[str, Any] | None]:
         held = positions.get(symbol)
+        if strategy_id:
+            bound_id = str(strategy_id).strip()
+            if held and held.get("strategy_id"):
+                if str(held["strategy_id"]) != bound_id:
+                    return None, None
+                try:
+                    return get_spec(self.db, bound_id), {
+                        "source": "position_strategy",
+                        "validation_id": None,
+                        "strategy_id": bound_id,
+                        "validation": None,
+                    }
+                except KeyError:
+                    return None, None
+            frame = self.db.query(
+                "SELECT * FROM validations WHERE strategy_id = ? AND symbol = ? AND exchange = ? "
+                "AND timeframe = ? AND passed = TRUE ORDER BY created_at DESC LIMIT 1",
+                [bound_id, symbol, self.settings.exchange, self.settings.timeframe],
+            )
+            if frame.empty:
+                return None, None
+            validation = frame.to_dict(orient="records")[0]
+            try:
+                spec = get_spec(self.db, bound_id)
+            except KeyError:
+                return None, None
+            return spec, {
+                "source": "bound_strategy",
+                "validation_id": validation.get("validation_id"),
+                "strategy_id": bound_id,
+                "holdout_experiment_id": validation.get("experiment_id"),
+                "validation": validation,
+            }
         if held and held.get("strategy_id"):
             try:
                 return get_spec(self.db, str(held["strategy_id"])), {
@@ -300,6 +337,10 @@ class PaperTrader:
         *,
         now_ms: int | None = None,
         symbols: tuple[str, ...] | list[str] | None = None,
+        max_orders_per_run: int | None = None,
+        max_order_notional: float | None = None,
+        strategy_id: str | None = None,
+        max_orders_per_day: int | None = None,
     ) -> dict[str, Any]:
         settings = self.settings
         db = self.db
@@ -369,6 +410,19 @@ class PaperTrader:
         }
 
         # --- signals from stored closed candles and causal features ----------------------
+        bound_strategy_id = str(strategy_id).strip() if strategy_id else None
+        day_start_ms = int(now) - (int(now) % 86_400_000)
+        daily_buy_orders_before = 0
+        if max_orders_per_day is not None:
+            daily_sql = (
+                "SELECT COUNT(*) FROM paper_orders WHERE account_id = ? AND side = 'buy' "
+                "AND status = 'filled' AND ts >= ?"
+            )
+            daily_params: list[Any] = [account_id, day_start_ms]
+            if bound_strategy_id:
+                daily_sql += " AND strategy_id = ?"
+                daily_params.append(bound_strategy_id)
+            daily_buy_orders_before = int(db.scalar(daily_sql, daily_params) or 0)
         tf_ms = timeframe_to_ms(settings.timeframe)
         desired_weights: dict[str, float] = {sym: 0.0 for sym in universe}
         volatilities: dict[str, float] = {sym: float("nan") for sym in universe}
@@ -376,7 +430,21 @@ class PaperTrader:
         bar_ages: list[float] = []
         reference_qv: dict[str, float | None] = {}
         for symbol in universe:
-            spec, meta = self._resolve_strategy(symbol, positions)
+            held_scope = positions.get(symbol)
+            if (
+                bound_strategy_id
+                and held_scope
+                and held_scope.get("strategy_id")
+                and str(held_scope["strategy_id"]) != bound_strategy_id
+            ):
+                desired_weights[symbol] = current_weights.get(symbol, 0.0)
+                signal_details[symbol] = {
+                    "strategy_id": str(held_scope["strategy_id"]), "validation_id": None, "signal": 0.0,
+                    "signal_ts": None, "bar_close_ts": None, "bar_age_seconds": None,
+                    "block_reason": "symbol is held by another strategy; bound rule does not manage it",
+                }
+                continue
+            spec, meta = self._resolve_strategy(symbol, positions, strategy_id=bound_strategy_id)
             if spec is None:
                 signal_details[symbol] = {
                     "strategy_id": None, "validation_id": None, "signal": 0.0,
@@ -550,8 +618,9 @@ class PaperTrader:
         approved = decision.approved_weights
 
         if decision.approved:
-            # Sells first to free cash, then buys.
+            # Sells first to free cash, then buys. Optional caps limit new buy orders.
             ordered_keys = sorted(keys, key=lambda s: (0 if approved.get(s, 0.0) < current_weights.get(s, 0.0) - EPS else 1, s))
+            entry_orders = 0
             for sym in ordered_keys:
                 if sym not in tickers:
                     continue
@@ -617,10 +686,27 @@ class PaperTrader:
                     fill_rows.append(self._fill_row(fill_id, order_id, account_id, now, sym, "sell", qty, quote.fill_price, quote.fee, cash))
                     filled_summaries.append({"side": "sell", "symbol": sym, "quantity": float(qty), "fill_price": float(quote.fill_price), "fee": float(quote.fee)})
                 elif delta > EPS:
+                    if max_orders_per_run is not None and entry_orders >= max(0, int(max_orders_per_run)):
+                        order_rows.append(self._skipped_order(
+                            account_id, now, sym, "buy", float(delta), "max_orders_per_run_cap",
+                            decision_id, strat_id, sig_ts,
+                        ))
+                        continue
+                    if max_orders_per_day is not None and (
+                        daily_buy_orders_before + entry_orders >= max(0, int(max_orders_per_day))
+                    ):
+                        order_rows.append(self._skipped_order(
+                            account_id, now, sym, "buy", float(delta), "max_orders_per_day_cap",
+                            decision_id, strat_id, sig_ts,
+                        ))
+                        continue
                     requested_qty = float(delta)
                     qty = requested_qty
                     for _ in range(6):
                         quote = self.broker.quote("buy", qty, bid, ask, reference_quote_volume=reference_qv.get(sym))
+                        if max_order_notional is not None and max_order_notional > 0 and qty * quote.fill_price > max_order_notional + 1e-9:
+                            qty = max_order_notional / max(float(quote.fill_price), 1e-9)
+                            continue
                         total = qty * quote.fill_price + quote.fee
                         if total <= cash + 1e-9:
                             break
@@ -655,6 +741,7 @@ class PaperTrader:
                             "quantity": float(qty), "avg_entry_price": float(quote.fill_price),
                             "entry_fees": float(quote.fee), "strategy_id": strat_id, "entry_ts": now,
                         }
+                    entry_orders += 1
                     order_rows.append(self._filled_order(
                         order_id, account_id, now, sym, "buy", qty, requested_qty, quote, decision_id,
                         strat_id, sig_ts, "risk_approved_entry" if new_entry else "risk_approved_rebalance",
@@ -694,6 +781,11 @@ class PaperTrader:
             "bar_age_seconds": bar_age_seconds,
             "costs": self.costs.__dict__,
             "risk_policy": self.policy.to_dict(),
+            "bound_strategy_id": bound_strategy_id,
+            "max_orders_per_run": max_orders_per_run,
+            "max_order_notional": max_order_notional,
+            "max_orders_per_day": max_orders_per_day,
+            "daily_buy_orders_before": daily_buy_orders_before,
             "n_filled_orders": len(filled_summaries),
             "n_skipped_orders": sum(1 for o in order_rows if o["status"] == "skipped"),
         }

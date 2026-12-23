@@ -9,7 +9,10 @@ submits orders and does not give investment advice.
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 from typing import Any
+
+from .universe import parse_option_occ
 
 
 def _num(value: Any) -> float | None:
@@ -93,13 +96,129 @@ def _row(
     }
 
 
+def _expiry_iso(expiration: Any, dte: Any = None, now_ms: int | None = None) -> str | None:
+    try:
+        ts = int(float(expiration))
+    except (TypeError, ValueError):
+        return None
+    if ts > 0:
+        return datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc).date().isoformat()
+    return None
+
+
+def _option_row(
+    raw: dict[str, Any],
+    *,
+    option_budget: float,
+    max_loss_cap: float,
+) -> dict[str, Any] | None:
+    contract = str(raw.get("contract") or raw.get("symbol") or "").strip().upper()
+    if not contract:
+        return None
+    side = str(raw.get("side") or raw.get("right") or "").strip().lower()
+    if side not in {"call", "put"}:
+        occ = parse_option_occ(contract)
+        if occ is not None:
+            side = str(occ.get("right") or side).lower()
+    strike = _num(raw.get("strike"))
+    if side not in {"call", "put"} or strike is None or strike <= 0:
+        return None
+    ask = _num(raw.get("ask"))
+    bid = _num(raw.get("bid"))
+    mid = _num(raw.get("mid"))
+    last = _num(raw.get("last"))
+    if mid is None and bid is not None and ask is not None and bid > 0 and ask >= bid:
+        mid = (bid + ask) / 2.0
+    premium = None
+    for candidate in (ask, mid, last):
+        if candidate is not None and candidate > 0:
+            premium = float(candidate)
+            break
+    dte_raw = _num(raw.get("dte"))
+    expiration_ms = raw.get("expiration")
+    expiry = _expiry_iso(expiration_ms)
+    if expiry is None:
+        occ = parse_option_occ(contract)
+        expiry = str(occ["expiration"]) if occ is not None else None
+    dte = int(dte_raw) if dte_raw is not None else None
+    if dte is None and expiry is not None:
+        try:
+            exp_date = datetime.strptime(expiry, "%Y-%m-%d").date()
+            dte = max(0, (exp_date - datetime.now(timezone.utc).date()).days)
+        except ValueError:
+            dte = None
+    occ = parse_option_occ(contract)
+    live_eligible = occ is not None
+    base = {
+        "contract": contract,
+        "underlying": str(raw.get("underlying") or (occ or {}).get("underlying") or "").upper(),
+        "side": side,
+        "strike": round(float(strike), 4),
+        "expiration": expiry,
+        "expiration_ms": int(float(expiration_ms)) if _num(expiration_ms) is not None else None,
+        "dte": dte,
+        "bid": round(bid, 4) if bid is not None else None,
+        "ask": round(ask, 4) if ask is not None else None,
+        "mid": round(mid, 4) if mid is not None else None,
+        "last": round(last, 4) if last is not None else None,
+        "premium_per_share": round(premium, 4) if premium is not None else None,
+        "premium_per_contract": round(premium * 100.0, 2) if premium is not None else None,
+        "breakeven": round(strike + premium if side == "call" else strike - premium, 4) if premium is not None else None,
+        "max_loss_per_contract": round(premium * 100.0, 2) if premium is not None else None,
+        "contracts_affordable": 0,
+        "suggested_contracts": 0,
+        "estimated_cost": 0.0,
+        "max_loss": 0.0,
+        "defined_risk": True,
+        "live_ticket_eligible": live_eligible,
+        "fits": False,
+        "reason": "premium quote unavailable",
+    }
+    if premium is None or premium <= 0:
+        return base
+    per_contract = premium * 100.0
+    affordable = int(math.floor((option_budget + 1e-9) / per_contract)) if option_budget > 0 else 0
+    limit_reason = ""
+    if max_loss_cap > 0 and affordable > 0:
+        affordable_cap = int(math.floor((max_loss_cap + 1e-9) / per_contract))
+        if affordable_cap < affordable:
+            affordable = affordable_cap
+            limit_reason = f" (defined-risk max-loss cap ${max_loss_cap:,.2f})"
+    estimated = affordable * per_contract
+    if affordable > 0:
+        reason = (
+            f"{affordable} contract(s) fit; each costs ${per_contract:,.2f} (premium ${premium:,.2f} x 100), "
+            f"max loss ${estimated:,.2f} within ${option_budget:,.2f} usable budget{limit_reason}"
+        )
+    else:
+        multiple = (per_contract / option_budget) if option_budget > 0 else None
+        reason = (
+            f"one contract costs ${per_contract:,.2f}, {multiple:.1f}x usable budget (${option_budget:,.2f})"
+            if multiple is not None and multiple > 1
+            else f"usable budget ${option_budget:,.2f} is below one contract at ${per_contract:,.2f}"
+        )
+    if not live_eligible:
+        reason += "; informational only — not an OCC stock option symbol, so the live ticket cannot place it"
+    base.update({
+        "contracts_affordable": affordable,
+        "suggested_contracts": affordable if live_eligible else 0,
+        "estimated_cost": round(estimated, 2) if live_eligible else 0.0,
+        "max_loss": round(estimated, 2) if live_eligible else 0.0,
+        "fits": bool(live_eligible and affordable > 0),
+        "reason": reason,
+    })
+    return base
+
+
 def analyze_live_account(
     account: dict[str, Any] | None,
     *,
     readiness: dict[str, Any] | None = None,
     scan_candidates: list[dict[str, Any]] | None = None,
     watchlist_quotes: list[dict[str, Any]] | None = None,
+    option_contracts: list[dict[str, Any]] | None = None,
     max_notional: float = 5000.0,
+    options_max_loss: float = 500.0,
     account_error: str | None = None,
     as_of: str | None = None,
 ) -> dict[str, Any]:
@@ -255,6 +374,36 @@ def analyze_live_account(
         notes.append(
             f"{len(fitting)} of {len(opportunities)} tracked symbol(s) fit within ${budget:,.2f} buying power (whole units for stocks/ETFs, fractional for crypto)."
         )
+
+    # Single-leg options affordability: premium, breakeven, max loss, expiry, contracts that fit.
+    options_cap = max(0.0, float(options_max_loss or 0.0))
+    option_budget = effective_ceiling
+    if options_cap > 0:
+        option_budget = min(option_budget, options_cap)
+    option_rows: list[dict[str, Any]] = []
+    if account:
+        seen_contracts: set[str] = set()
+        for raw in option_contracts or []:
+            if not isinstance(raw, dict):
+                continue
+            row = _option_row(raw, option_budget=option_budget, max_loss_cap=options_cap)
+            if row is None or row["contract"] in seen_contracts:
+                continue
+            seen_contracts.add(row["contract"])
+            option_rows.append(row)
+        option_rows.sort(key=lambda r: (
+            0 if r["fits"] else 1,
+            0 if r.get("live_ticket_eligible") else 1,
+            r.get("premium_per_contract") if r.get("premium_per_contract") is not None else 10**12,
+            str(r.get("contract")),
+        ))
+        if option_rows:
+            option_fitting = [r for r in option_rows if r["fits"]]
+            notes.append(
+                f"{len(option_fitting)} of {len(option_rows)} single-leg option contract(s) fit within "
+                f"${option_budget:,.2f} usable option budget (single-leg long premium is the defined max loss)."
+            )
+    option_fitting = [r for r in option_rows if r.get("fits") and r.get("live_ticket_eligible")]
     return {
         "account": account,
         "account_error": account_error,
@@ -264,11 +413,17 @@ def analyze_live_account(
             "options_level": options_level,
             "options_level_rank": _options_level_rank(options_level),
             "max_option_premium_per_share": round(effective_ceiling / 100.0, 4) if effective_ceiling > 0 else 0.0,
+            "options_budget": round(option_budget, 2),
+            "options_max_loss_cap": round(options_cap, 2),
+            "option_premium_budget_per_share": round(option_budget / 100.0, 4) if option_budget > 0 else 0.0,
             "currency": (account or {}).get("currency") or "USD",
         },
         "checks": checks,
         "notes": notes,
         "opportunities": opportunities[:40],
+        "option_contracts": option_rows[:30],
+        "n_option_contracts": len(option_rows),
+        "n_option_fitting": len(option_fitting),
         "n_fitting": len(fitting),
         "n_tracked": len(opportunities),
         "as_of": as_of,

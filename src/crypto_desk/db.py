@@ -548,6 +548,56 @@ CREATE TABLE IF NOT EXISTS live_checks (
     summary_json VARCHAR,
     error VARCHAR
 );
+
+CREATE TABLE IF NOT EXISTS live_sync_snapshots (
+    snapshot_id VARCHAR PRIMARY KEY,
+    ts BIGINT,
+    broker VARCHAR,
+    ok BOOLEAN,
+    credential_ok BOOLEAN,
+    cash DOUBLE,
+    buying_power DOUBLE,
+    equity DOUBLE,
+    positions_value DOUBLE,
+    open_orders_count INTEGER,
+    fills_count INTEGER,
+    positions_json VARCHAR,
+    open_orders_json VARCHAR,
+    fills_json VARCHAR,
+    drift_json VARCHAR,
+    summary_json VARCHAR,
+    error VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS live_order_events (
+    event_key VARCHAR PRIMARY KEY,
+    ts BIGINT,
+    broker VARCHAR,
+    broker_order_id VARCHAR,
+    symbol VARCHAR,
+    asset_class VARCHAR,
+    side VARCHAR,
+    quantity DOUBLE,
+    fill_price DOUBLE,
+    status VARCHAR,
+    source VARCHAR,
+    detail_json VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS research_promotions (
+    promotion_id VARCHAR PRIMARY KEY,
+    ts BIGINT,
+    strategy_id VARCHAR,
+    model VARCHAR,
+    symbol VARCHAR,
+    asset_class VARCHAR,
+    timeframe VARCHAR,
+    fee_bps DOUBLE,
+    slippage_bps DOUBLE,
+    gates_json VARCHAR,
+    rule_id VARCHAR,
+    paper_only BOOLEAN
+);
 """
 
 CANDLE_COLUMNS = [

@@ -20,7 +20,7 @@ from ..notify.telegram import TelegramNotifier
 from ..paper.trader import PaperTrader
 from ..risk.policy import RiskPolicy
 from ..utils import iso_utc, json_dumps, new_id, utc_now_ms
-from . import automation, sniper, ticket
+from . import automation, live_sync, sniper, ticket
 from . import live as live_mod
 from .allocation import build_allocation_plan
 from .correlation import build_correlation_snapshot
@@ -28,6 +28,7 @@ from .features import FEATURE_MIGRATIONS, MIGRATION_NOTE
 from .live_analysis import analyze_live_account
 from .providers import PublicDataError, PublicProviders
 from .research_lab import run_research_lab
+from .research_promotion import promote_research_model
 from .universe import (
     DEFAULT_WATCHLIST,
     STOCK_BY_SYMBOL,
@@ -654,14 +655,64 @@ class TerminalAPI:
         plan["as_of"] = _iso(utc_now_ms())
         return plan
 
-    def research_lab(self, symbol: str, asset_class: str = "crypto", timeframe: str = "1d") -> dict[str, Any]:
-        """RL Q-learning agent and small prediction model zoo on public candles."""
+    def research_lab(
+        self,
+        symbol: str,
+        asset_class: str = "crypto",
+        timeframe: str = "1d",
+        *,
+        fee_bps: float | str | None = None,
+        slippage_bps: float | str | None = None,
+        cost_bps: float | str | None = None,
+    ) -> dict[str, Any]:
+        """RL/model zoo with walk-forward folds, fees, slippage, and holdout gates."""
         try:
-            result = run_research_lab(self.providers, symbol, asset_class, timeframe)
+            result = run_research_lab(
+                self.providers, symbol, asset_class, timeframe,
+                fee_bps=None if fee_bps in (None, "") else float(fee_bps),
+                slippage_bps=None if slippage_bps in (None, "") else float(slippage_bps),
+                cost_bps=None if cost_bps in (None, "") else float(cost_bps),
+            )
         except PublicDataError as exc:
             raise ApiError(502, str(exc)) from exc
         except ValueError as exc:
             raise ApiError(400, str(exc)) from exc
+        return result
+
+    def research_promotions(self) -> list[dict[str, Any]]:
+        rows = self._rows(
+            "SELECT * FROM research_promotions ORDER BY ts DESC LIMIT 12"
+        )
+        for row in rows:
+            row["ts"] = _iso(row.get("ts"))
+            row["gates"] = _loads(row.pop("gates_json", None), [])
+        return rows
+
+    def promote_research(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Promote a passing Research Lab model to paper only (strategy + capped rule)."""
+        try:
+            result = promote_research_model(self.settings, self.db, self.providers, body)
+        except PublicDataError as exc:
+            raise ApiError(502, str(exc)) from exc
+        except ValueError as exc:
+            raise ApiError(409, str(exc)) from exc
+        try:
+            self.db.insert_rows(
+                "research_promotions",
+                ["promotion_id", "ts", "strategy_id", "model", "symbol", "asset_class", "timeframe",
+                 "fee_bps", "slippage_bps", "gates_json", "rule_id", "paper_only"],
+                [{
+                    "promotion_id": new_id("promo"), "ts": utc_now_ms(),
+                    "strategy_id": result["strategy"]["strategy_id"], "model": result["model"],
+                    "symbol": result["symbol"], "asset_class": result["asset_class"],
+                    "timeframe": result["timeframe"], "fee_bps": result.get("fee_bps"),
+                    "slippage_bps": result.get("slippage_bps"),
+                    "gates_json": json_dumps(result["gates"]),
+                    "rule_id": (result.get("rule") or {}).get("rule_id"), "paper_only": True,
+                }],
+            )
+        except Exception:  # noqa: BLE001 - promotion result is still usable without the summary row
+            pass
         return result
 
     def portfolio(self) -> dict[str, Any]:
@@ -734,8 +785,13 @@ class TerminalAPI:
         )
         for e in events:
             e["ts"] = _iso(e.get("ts"))
+        try:
+            reconciliation = live_sync.reconcile_live_account(self.settings, self.db, self.gateway)
+        except Exception as exc:  # noqa: BLE001 - keep the paper portfolio available
+            reconciliation = {**live_sync.live_reconciliation_view(self.settings, self.db), "error": str(exc)[:200]}
         return {
             "paper": {**paper, **paper_extra},
+            "live_reconciliation": reconciliation,
             "ticket": ticket.ticket_portfolio(
                 self.db, order_limit=30, providers=self.providers, protection_config=self.settings,
             ),
@@ -799,6 +855,7 @@ class TerminalAPI:
                 "ml_models": int(data_counts.get("ml_models") or 0),
             },
             "strategy_rows": strategies,
+            "research_promotions": self.research_promotions(),
             "anomalies": anomalies,
             "news": self._recent_news(limit=12),
             "pulse": self._pulse_summary(),
@@ -814,6 +871,7 @@ class TerminalAPI:
             "provider_errors": provider_status.get("last_errors") or {},
             "cache_entries": provider_status.get("cache_entries") or 0,
             "live": self._readiness(),
+            "live_reconciliation": live_sync.live_reconciliation_view(self.settings, self.db),
             "execution_audits": live_mod.recent_audits(self.db, limit=12),
             "telegram": {
                 "configured": bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID")),
@@ -978,46 +1036,112 @@ class TerminalAPI:
         checked_ms = utc_now_ms()
         self._live_snapshot = {"ts": checked_ms, "data": result}
         self._record_live_check(broker or str(result.get("broker") or ""), environment or str(result.get("environment") or ""), True, result)
+        try:
+            live_sync.reconcile_live_account(self.settings, self.db, self.gateway, force=True)
+        except Exception:  # noqa: BLE001 - the read-only test itself already succeeded
+            pass
         out = dict(result)
         out["verified_with_credentials"] = True
         out["checked_at"] = _iso(checked_ms)
         return out
 
+    def live_reconcile(self) -> dict[str, Any]:
+        """Force one read-only reconciliation sync (never sends a broker order)."""
+        return live_sync.reconcile_live_account(self.settings, self.db, self.gateway, force=True)
+
+    def live_reconciliation(self) -> dict[str, Any]:
+        return live_sync.reconcile_live_account(self.settings, self.db, self.gateway, force=False)
+
+    def _live_option_contracts(self, watch_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        underlyings: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for row in watch_rows:
+            cls = str(row.get("asset_class") or "").strip().lower()
+            sym = str(row.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            if cls == "crypto":
+                underlying = sym.split("/", 1)[0].split("-", 1)[0] + "-USD"
+                kind = "crypto_option"
+            elif cls in {"stock", "etf"}:
+                underlying = sym
+                kind = "stock_option"
+            else:
+                continue
+            if underlying in seen:
+                continue
+            seen.add(underlying)
+            underlyings.append((underlying, kind))
+            if len(underlyings) >= 3:
+                break
+        if not underlyings:
+            underlyings = [("BTC-USD", "crypto_option"), ("AAPL", "stock_option")]
+
+        def load_chain(item: tuple[str, str]) -> list[dict[str, Any]]:
+            underlying, kind = item
+            try:
+                if kind == "crypto_option":
+                    summary = self.providers.crypto_option_summary(underlying)
+                else:
+                    summary = self.providers.stock_option_summary(underlying)
+            except Exception:  # noqa: BLE001 - one chain failure must not break the live view
+                return []
+            if not isinstance(summary, dict) or summary.get("error"):
+                return []
+            spot = _num(summary.get("spot")) or 0.0
+            contracts = [c for c in (summary.get("contracts") or []) if isinstance(c, dict)]
+            contracts.sort(key=lambda c: (
+                abs((_num(c.get("strike")) or spot) - spot) / spot if spot > 0 else 0.0,
+                _num(c.get("dte")) if _num(c.get("dte")) is not None else 10**6,
+                str(c.get("contract") or ""),
+            ))
+            rows: list[dict[str, Any]] = []
+            for contract in contracts[:12]:
+                row = dict(contract)
+                row.setdefault("underlying", summary.get("underlying") or underlying)
+                row.setdefault("asset_class", kind)
+                if row.get("expiration") is None:
+                    row["expiration"] = summary.get("expiration")
+                if row.get("dte") is None:
+                    row["dte"] = summary.get("dte")
+                rows.append(row)
+            return rows
+
+        out: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=min(3, len(underlyings))) as pool:
+            futures = [pool.submit(load_chain, item) for item in underlyings]
+            for fut in as_completed(futures):
+                try:
+                    out.extend(fut.result())
+                except Exception:  # noqa: BLE001
+                    continue
+        return out
+
     def live_overview(self, *, refresh: bool = False) -> dict[str, Any]:
-        """Live account snapshot plus checks and affordability analysis for the Live view."""
+        """Live account snapshot, read-only reconciliation, checks, and affordability analysis."""
         readiness = self._readiness()
         snapshot: dict[str, Any] | None = None
         account_error: str | None = None
         cached = False
+        reconciliation: dict[str, Any]
         if readiness.get("configured"):
-            now = int(utc_now_ms())
-            if not refresh and self._live_snapshot and now - int(self._live_snapshot.get("ts") or 0) < 30_000:
-                snapshot = self._live_snapshot.get("data")
-                cached = True
+            reconciliation = live_sync.reconcile_live_account(
+                self.settings, self.db, self.gateway, force=bool(refresh)
+            )
+            cached = bool(reconciliation.get("cached"))
+            snapshot = reconciliation.get("snapshot") if isinstance(reconciliation.get("snapshot"), dict) else None
+            if snapshot is not None:
+                if reconciliation.get("credential_ok"):
+                    readiness = self._readiness()
             else:
-                try:
-                    snapshot_fn = getattr(self.gateway, "account_snapshot", None) or self.gateway.test_connection
-                    raw = snapshot_fn()
-                    if isinstance(raw, dict):
-                        snapshot = raw
-                        self._live_snapshot = {"ts": now, "data": snapshot}
-                        if snapshot.get("ok") is not False and not readiness.get("verified_with_credentials"):
-                            self._record_live_check(
-                                str(readiness.get("broker") or snapshot.get("broker") or ""),
-                                str(readiness.get("environment") or snapshot.get("environment") or ""),
-                                True, snapshot,
-                            )
-                            readiness = self._readiness()
-                    else:
-                        account_error = "unexpected live account response"
-                except live_mod.LiveTradingLocked as exc:
-                    account_error = str(exc)
-                except live_mod.LiveOrderError as exc:
-                    account_error = str(exc)
-                except Exception as exc:  # noqa: BLE001
-                    account_error = f"{type(exc).__name__}: {exc}"
+                account_error = (
+                    reconciliation.get("error")
+                    or (reconciliation.get("warnings") or [None])[0]
+                    or "no live account snapshot available yet"
+                )
         else:
             account_error = "; ".join(readiness.get("reasons") or ["live broker is not configured"])
+            reconciliation = live_sync.live_reconciliation_view(self.settings, self.db)
 
         scan_candidates: list[dict[str, Any]] = []
         try:
@@ -1053,25 +1177,35 @@ class TerminalAPI:
                         watch_quotes.append(q)
 
         try:
-            cap = float(self.gateway.max_order_notional())
+            limits = live_mod.live_limits(getattr(self.gateway, "_env", os.environ))
         except Exception:  # noqa: BLE001
-            cap = live_mod.live_max_order_notional()
+            limits = live_mod.live_limits()
+        cap = float(limits["max_order_notional"])
+        option_contracts = self._live_option_contracts(watch_rows) if snapshot is not None else []
         now_iso = _iso(utc_now_ms())
         analysis = analyze_live_account(
             snapshot,
             readiness=readiness,
             scan_candidates=scan_candidates,
             watchlist_quotes=watch_quotes,
+            option_contracts=option_contracts,
             max_notional=cap,
+            options_max_loss=float(limits["options_max_loss"]),
             account_error=account_error,
             as_of=now_iso,
         )
+        if snapshot is not None:
+            snapshot = {**snapshot}
+            for key in ("options_trading_level", "account_type", "status", "trade_permissions"):
+                if not snapshot.get(key) and reconciliation.get("snapshot"):
+                    snapshot[key] = (reconciliation.get("snapshot") or {}).get(key)
         return {
             "live": readiness,
             "session": readiness,
             "account": snapshot,
             "account_error": account_error,
             "account_cached": cached,
+            "reconciliation": reconciliation,
             "analysis": analysis,
             "audits": live_mod.recent_audits(self.db, limit=10),
             "as_of": now_iso,
@@ -1079,13 +1213,18 @@ class TerminalAPI:
 
     def live_order(self, body: dict[str, Any]) -> dict[str, Any]:
         try:
-            return live_mod.submit_live_order(self.db, self.arm_state, self.gateway, body)
+            result = live_mod.submit_live_order(self.db, self.arm_state, self.gateway, body)
         except live_mod.LiveTradingLocked as exc:
             raise ApiError(403, str(exc)) from exc
         except ValueError as exc:
             raise ApiError(400, str(exc)) from exc
         except live_mod.LiveOrderError as exc:
             raise ApiError(502, str(exc)) from exc
+        try:
+            live_sync.reconcile_live_account(self.settings, self.db, self.gateway, force=True)
+        except Exception:  # noqa: BLE001 - a submitted order stands even if the read-only sync fails
+            pass
+        return result
 
 
 __all__ = ["ApiError", "TerminalAPI"]

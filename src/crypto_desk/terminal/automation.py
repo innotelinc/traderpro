@@ -151,6 +151,20 @@ def _clean_conditions(kind: str, raw: Any) -> dict[str, Any]:
     if kind == "options_scan":
         iv = _finite(data.get("notify_min_atm_iv"), 0.8) or 0.8
         return {"notify_min_atm_iv": max(0.1, min(5.0, iv))}
+    if kind == "paper_cycle":
+        caps = _clean_paper_caps(data)
+        out: dict[str, Any] = {
+            "paper_max_orders_per_run": caps["paper_max_orders_per_run"],
+            "paper_max_order_notional": caps["paper_max_order_notional"],
+            "paper_max_orders_per_day": caps["paper_max_orders_per_day"],
+            "live_orders": False,
+        }
+        strategy_id = str(data.get("source_strategy_id") or "").strip()
+        if strategy_id:
+            out["source_strategy_id"] = strategy_id
+        if data.get("promoted_from") == "research_lab":
+            out["promoted_from"] = "research_lab"
+        return out
     return {}
 
 
@@ -792,9 +806,19 @@ def _run_options(settings: Any, db: Database, providers: Any, rule: dict[str, An
 def _run_paper(
     settings: Any, db: Database, rule: dict[str, Any], notifier: Any, providers: Any = None
 ) -> tuple[str, str, dict[str, Any]]:
+    symbols = rule.get("symbols") or None
+    conditions = dict(rule.get("conditions") or {})
+    caps = _clean_paper_caps(conditions)
+    source_strategy_id = str(conditions.get("source_strategy_id") or "").strip() or None
     trader = PaperTrader(settings, db, notifier=notifier)
     try:
-        result = trader.step(symbols=rule.get("symbols") or None)
+        result = trader.step(
+            symbols=symbols,
+            max_orders_per_run=int(caps["paper_max_orders_per_run"]),
+            max_order_notional=float(caps["paper_max_order_notional"]),
+            strategy_id=source_strategy_id,
+            max_orders_per_day=int(caps["paper_max_orders_per_day"]),
+        )
     finally:
         trader.close()
     ticket_sync: dict[str, Any] | None = None
@@ -823,6 +847,11 @@ def _run_paper(
         "cash": result.get("cash"), "fills": len(result.get("fills") or []),
         "orders": len(result.get("orders") or []), "halted": result.get("halted"),
         "reasons": (result.get("reasons") or [])[:5],
+        "source_strategy_id": source_strategy_id,
+        "paper_max_orders_per_run": int(caps["paper_max_orders_per_run"]),
+        "paper_max_order_notional": float(caps["paper_max_order_notional"]),
+        "paper_max_orders_per_day": int(caps["paper_max_orders_per_day"]),
+        "live_orders": False,
     }
     if ticket_sync is not None:
         details["ticket_sync"] = ticket_sync

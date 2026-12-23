@@ -26,10 +26,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from ..db import Database
-from ..utils import json_dumps, new_id, utc_now_ms
+from ..utils import json_dumps, new_id, stable_hash, utc_now_ms
 from .universe import CRYPTO_SYMBOL_RE, OPTION_OCC_RE, STOCK_SYMBOL_RE
 
 LIVE_GATE_ENV = "DESK_LIVE_TRADING"
@@ -50,6 +51,17 @@ AUDIT_COLUMNS = [
 ]
 LIVE_MAX_NOTIONAL_ENV = "DESK_LIVE_MAX_NOTIONAL"
 LIVE_MAX_NOTIONAL_DEFAULT = 5000.0
+LIVE_DAILY_NOTIONAL_ENV = "DESK_LIVE_DAILY_MAX_NOTIONAL"
+LIVE_DAILY_NOTIONAL_DEFAULT = 5000.0
+LIVE_MAX_ORDERS_PER_DAY_ENV = "DESK_LIVE_MAX_ORDERS_PER_DAY"
+LIVE_MAX_ORDERS_PER_DAY_DEFAULT = 10
+LIVE_SYMBOL_COOLDOWN_ENV = "DESK_LIVE_SYMBOL_COOLDOWN_SECONDS"
+LIVE_SYMBOL_COOLDOWN_DEFAULT = 120.0
+LIVE_OPTION_MAX_LOSS_ENV = "DESK_LIVE_OPTIONS_MAX_LOSS"
+LIVE_OPTION_MAX_LOSS_DEFAULT = 500.0
+LIVE_OPTION_MAX_CONTRACTS_ENV = "DESK_LIVE_OPTIONS_MAX_CONTRACTS"
+LIVE_OPTION_MAX_CONTRACTS_DEFAULT = 10
+DAY_MS = 86_400_000
 
 
 class LiveTradingLocked(RuntimeError):
@@ -83,6 +95,52 @@ def live_max_order_notional(env: Any = None) -> float:
     if not math.isfinite(value) or value <= 0:
         value = LIVE_MAX_NOTIONAL_DEFAULT
     return min(max(value, 10.0), 10_000_000.0)
+
+
+def _env_float_positive(source: Any, name: str, default: float, *, low: float, high: float) -> float:
+    raw = source.get(name)
+    try:
+        value = float(raw) if raw not in (None, "") else default
+    except (TypeError, ValueError):
+        value = default
+    if not math.isfinite(value) or value <= 0:
+        value = default
+    return min(max(value, low), high)
+
+
+def live_limits(env: Any = None) -> dict[str, float]:
+    """Server-side live order risk limits. Read from env; never stored in DuckDB."""
+    source = os.environ if env is None else env
+    return {
+        "max_order_notional": live_max_order_notional(source),
+        "max_daily_notional": _env_float_positive(
+            source, LIVE_DAILY_NOTIONAL_ENV, LIVE_DAILY_NOTIONAL_DEFAULT, low=10.0, high=10_000_000.0,
+        ),
+        "max_orders_per_day": int(_env_float_positive(
+            source, LIVE_MAX_ORDERS_PER_DAY_ENV, float(LIVE_MAX_ORDERS_PER_DAY_DEFAULT), low=1.0, high=1000.0,
+        )),
+        "symbol_cooldown_seconds": _env_float_positive(
+            source, LIVE_SYMBOL_COOLDOWN_ENV, LIVE_SYMBOL_COOLDOWN_DEFAULT, low=0.0, high=86_400.0,
+        ) if str(source.get(LIVE_SYMBOL_COOLDOWN_ENV) or "").strip() != "0" else 0.0,
+        "options_max_loss": _env_float_positive(
+            source, LIVE_OPTION_MAX_LOSS_ENV, LIVE_OPTION_MAX_LOSS_DEFAULT, low=1.0, high=1_000_000.0,
+        ),
+        "options_max_contracts": int(_env_float_positive(
+            source, LIVE_OPTION_MAX_CONTRACTS_ENV, float(LIVE_OPTION_MAX_CONTRACTS_DEFAULT), low=1.0, high=1000.0,
+        )),
+    }
+
+
+def _limit_fields(limits: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "max_order_notional": limits["max_order_notional"],
+        "max_daily_notional": limits["max_daily_notional"],
+        "max_orders_per_day": limits["max_orders_per_day"],
+        "symbol_cooldown_seconds": limits["symbol_cooldown_seconds"],
+        "options_max_loss": limits["options_max_loss"],
+        "options_max_contracts": limits["options_max_contracts"],
+        "live_limits": limits,
+    }
 
 
 def _public_base_valid(raw_base: str) -> bool:
@@ -136,11 +194,16 @@ def _alpaca_readiness(source: Any) -> dict[str, Any]:
         "arm_phrase": LIVE_ARM_PHRASE,
         "mode_label": mode_label,
         "reasons": reasons,
-        "max_order_notional": max_notional,
+        **_limit_fields(live_limits(source)),
         "env_vars": [
             "ALPACA_API_KEY", "ALPACA_API_SECRET", "ALPACA_ENV=live|paper",
             f"{LIVE_GATE_ENV}={LIVE_GATE_VALUE}",
             f"{LIVE_MAX_NOTIONAL_ENV} (optional, default {LIVE_MAX_NOTIONAL_DEFAULT:,.0f})",
+            f"{LIVE_DAILY_NOTIONAL_ENV} (optional, default {LIVE_DAILY_NOTIONAL_DEFAULT:,.0f})",
+            f"{LIVE_MAX_ORDERS_PER_DAY_ENV} (optional, default {LIVE_MAX_ORDERS_PER_DAY_DEFAULT})",
+            f"{LIVE_SYMBOL_COOLDOWN_ENV} (optional, default {LIVE_SYMBOL_COOLDOWN_DEFAULT:,.0f})",
+            f"{LIVE_OPTION_MAX_LOSS_ENV} (optional, default {LIVE_OPTION_MAX_LOSS_DEFAULT:,.0f})",
+            f"{LIVE_OPTION_MAX_CONTRACTS_ENV} (optional, default {LIVE_OPTION_MAX_CONTRACTS_DEFAULT})",
             "DESK_LIVE_BROKER=public|alpaca (optional selector)",
         ],
         "order_policy": (
@@ -187,13 +250,18 @@ def _public_readiness(source: Any) -> dict[str, Any]:
         "arm_phrase": LIVE_ARM_PHRASE,
         "mode_label": mode_label,
         "reasons": reasons,
-        "max_order_notional": max_notional,
+        **_limit_fields(live_limits(source)),
         "env_vars": [
             "PUBLIC_API_SECRET",
             "PUBLIC_ACCOUNT_ID (optional; first brokerage account is used if unset)",
             f"PUBLIC_API_BASE_URL (optional; default {PUBLIC_DEFAULT_BASE_URL})",
             f"{LIVE_GATE_ENV}={LIVE_GATE_VALUE}",
             f"{LIVE_MAX_NOTIONAL_ENV} (optional, default {LIVE_MAX_NOTIONAL_DEFAULT:,.0f})",
+            f"{LIVE_DAILY_NOTIONAL_ENV} (optional, default {LIVE_DAILY_NOTIONAL_DEFAULT:,.0f})",
+            f"{LIVE_MAX_ORDERS_PER_DAY_ENV} (optional, default {LIVE_MAX_ORDERS_PER_DAY_DEFAULT})",
+            f"{LIVE_SYMBOL_COOLDOWN_ENV} (optional, default {LIVE_SYMBOL_COOLDOWN_DEFAULT:,.0f})",
+            f"{LIVE_OPTION_MAX_LOSS_ENV} (optional, default {LIVE_OPTION_MAX_LOSS_DEFAULT:,.0f})",
+            f"{LIVE_OPTION_MAX_CONTRACTS_ENV} (optional, default {LIVE_OPTION_MAX_CONTRACTS_DEFAULT})",
             "DESK_LIVE_BROKER=public|alpaca (optional selector)",
         ],
         "order_policy": (
@@ -468,6 +536,9 @@ class AlpacaGateway:
         snapshot = self.test_connection()
         snapshot.setdefault("positions", [])
         snapshot.setdefault("open_orders", 0)
+        snapshot.setdefault("open_order_rows", [])
+        snapshot.setdefault("fills", [])
+        snapshot.setdefault("positions_value", 0.0)
         return snapshot
 
     def test_connection(self) -> dict[str, Any]:
@@ -810,6 +881,93 @@ class PublicComGateway:
         orders = portfolio.get("orders") if isinstance(portfolio.get("orders"), list) else []
         return out, round(total_value, 6), len(orders)
 
+    @staticmethod
+    def _portfolio_orders(portfolio: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Normalize Public.com open orders and fills (read-only display safety)."""
+        open_statuses = {"new", "open", "pending", "queued", "accepted", "working", "partially_filled"}
+        filled_statuses = {"filled", "executed", "completed", "done"}
+        open_rows: list[dict[str, Any]] = []
+        fills: list[dict[str, Any]] = []
+        seen_fills: set[str] = set()
+        raw_orders = portfolio.get("orders") if isinstance(portfolio.get("orders"), list) else []
+        for index, row in enumerate(raw_orders):
+            if not isinstance(row, dict):
+                continue
+            instrument = row.get("instrument") if isinstance(row.get("instrument"), dict) else {}
+            order_id = str(row.get("orderId") or row.get("order_id") or row.get("id") or f"order-{index + 1}")
+            status_raw = str(row.get("status") or row.get("orderStatus") or "open").strip().lower()
+            symbol = str(
+                instrument.get("symbol") or row.get("symbol") or instrument.get("instrumentSymbol") or ""
+            ).strip().upper()
+            raw_type = str(instrument.get("type") or row.get("instrumentType") or row.get("type") or "").strip().upper()
+            asset_class = {"EQUITY": "stock", "ETF": "etf", "OPTION": "option", "CRYPTO": "crypto"}.get(
+                raw_type, raw_type.lower() or "unknown"
+            )
+            side = str(row.get("orderSide") or row.get("side") or "").strip().lower()
+            qty = _num(row.get("quantity") or row.get("orderQuantity"))
+            filled_qty = _num(row.get("filledQuantity") or row.get("filled_qty") or row.get("cumQuantity"))
+            limit_price = _num(row.get("limitPrice") or row.get("limit_price"))
+            avg_price = _num(
+                row.get("averagePrice") or row.get("filledAvgPrice") or row.get("avgPrice")
+                or row.get("fillPrice") or row.get("price")
+            )
+            normalized = {
+                "order_id": order_id,
+                "client_order_id": str(row.get("clientOrderId") or row.get("client_order_id") or ""),
+                "symbol": symbol or "—",
+                "asset_class": asset_class,
+                "side": side,
+                "order_type": str(row.get("orderType") or row.get("type") or "").strip().lower() or None,
+                "status": status_raw,
+                "quantity": qty,
+                "filled_qty": filled_qty,
+                "limit_price": limit_price,
+                "avg_price": avg_price,
+                "created_at": row.get("createdAt") or row.get("submittedAt") or row.get("created_at"),
+                "open_close": str(row.get("openCloseIndicator") or row.get("open_close") or "").strip().lower() or None,
+            }
+            if status_raw in open_statuses or (status_raw not in filled_statuses and status_raw not in {"cancelled", "canceled", "rejected", "expired"}):
+                open_rows.append(normalized)
+            if status_raw in filled_statuses or (filled_qty is not None and filled_qty > 0):
+                fill_id = str(row.get("fillId") or row.get("executionId") or f"{order_id}:fill")
+                if fill_id not in seen_fills:
+                    seen_fills.add(fill_id)
+                    fills.append({
+                        "fill_id": fill_id,
+                        "order_id": order_id,
+                        "symbol": symbol or "—",
+                        "asset_class": asset_class,
+                        "side": side,
+                        "quantity": filled_qty if filled_qty is not None else qty,
+                        "price": avg_price if avg_price is not None else limit_price,
+                        "status": status_raw,
+                        "ts": row.get("filledAt") or row.get("updatedAt") or row.get("createdAt"),
+                    })
+        raw_fills = portfolio.get("fills") if isinstance(portfolio.get("fills"), list) else []
+        for index, row in enumerate(raw_fills):
+            if not isinstance(row, dict):
+                continue
+            instrument = row.get("instrument") if isinstance(row.get("instrument"), dict) else {}
+            fill_id = str(row.get("fillId") or row.get("executionId") or row.get("id") or f"fill-{index + 1}")
+            if fill_id in seen_fills:
+                continue
+            seen_fills.add(fill_id)
+            raw_type = str(instrument.get("type") or row.get("instrumentType") or row.get("type") or "").strip().upper()
+            fills.append({
+                "fill_id": fill_id,
+                "order_id": str(row.get("orderId") or row.get("order_id") or ""),
+                "symbol": str(instrument.get("symbol") or row.get("symbol") or "—").strip().upper(),
+                "asset_class": {"EQUITY": "stock", "ETF": "etf", "OPTION": "option", "CRYPTO": "crypto"}.get(
+                    raw_type, raw_type.lower() or "unknown"
+                ),
+                "side": str(row.get("orderSide") or row.get("side") or "").strip().lower(),
+                "quantity": _num(row.get("quantity") or row.get("filledQuantity") or row.get("qty")),
+                "price": _num(row.get("price") or row.get("fillPrice") or row.get("averagePrice")),
+                "status": str(row.get("status") or "filled").strip().lower(),
+                "ts": row.get("filledAt") or row.get("executedAt") or row.get("createdAt") or row.get("ts"),
+            })
+        return open_rows, fills
+
     def account_snapshot(self) -> dict[str, Any]:
         """Read-only account snapshot. Needs configured keys, not the trading gate."""
         self._assert_configured()
@@ -840,7 +998,8 @@ class PublicComGateway:
             or buying_power_raw.get("buyingPower")
             or buying_power_raw.get("cashOnlyBuyingPower")
         )
-        positions, positions_value, open_orders = self._portfolio_positions(portfolio)
+        positions, positions_value, _raw_order_count = self._portfolio_positions(portfolio)
+        open_order_rows, fills = self._portfolio_orders(portfolio)
         portfolio_value = _num(portfolio.get("totalAccountValue"))
         if has_equity:
             equity_value: float | None = total_equity
@@ -870,7 +1029,9 @@ class PublicComGateway:
             "trade_permissions": (meta or {}).get("tradePermissions"),
             "positions": positions,
             "positions_value": positions_value if positions else 0.0,
-            "open_orders": open_orders,
+            "open_orders": len(open_order_rows),
+            "open_order_rows": open_order_rows[:100],
+            "fills": fills[:100],
         }
 
     def test_connection(self) -> dict[str, Any]:
@@ -884,6 +1045,67 @@ def gateway_from_env(env: Any = None) -> Any:
     if selected_live_broker(source) == "alpaca":
         return AlpacaGateway(env=source)
     return PublicComGateway(env=source)
+
+
+def _option_expiry_date(occ_symbol: str) -> str | None:
+    """Return YYYY-MM-DD expiry from an OCC symbol, or None if not parseable."""
+    symbol = str(occ_symbol or "").strip().upper()
+    if len(symbol) < 16:
+        return None
+    yymmdd = symbol[-15:-9]
+    if not yymmdd.isdigit():
+        return None
+    try:
+        parsed = datetime.strptime("20" + yymmdd, "%Y%m%d").date()
+    except ValueError:
+        return None
+    return parsed.isoformat()
+
+
+def live_usage_today(
+    db: Database, broker: str, *, mode: str | None = None, now_ms: int | None = None
+) -> dict[str, Any]:
+    """Submitted live order count and notional since the UTC day start, from the audit trail.
+
+    When ``mode`` is given (for example ``live`` or ``alpaca_paper``), only orders in that
+    execution mode count, so Alpaca paper fills do not consume real-money live limits.
+    """
+    now = int(now_ms if now_ms is not None else utc_now_ms())
+    day_start = now - (now % DAY_MS)
+    sql = (
+        "SELECT ts, symbol, request_json FROM execution_audit WHERE broker = ? AND ts >= ? "
+        "AND status IN ('submitted', 'unknown')"
+    )
+    params: list[Any] = [str(broker or ""), day_start]
+    if mode:
+        sql += " AND mode = ?"
+        params.append(str(mode))
+    frame = db.query(sql + " ORDER BY ts DESC", params)
+    count = 0
+    notional = 0.0
+    last_symbol: dict[str, int] = {}
+    for row in frame.to_dict(orient="records"):
+        count += 1
+        req: dict[str, Any] = {}
+        try:
+            raw = row.get("request_json")
+            req = json.loads(raw) if isinstance(raw, str) and raw else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            req = {}
+        qty = _num(req.get("quantity")) or 0.0
+        limit = _num(req.get("limit_price")) or 0.0
+        asset_class = str(req.get("asset_class") or "").strip().lower()
+        multiplier = 100.0 if asset_class in {"us_option", "option"} else 1.0
+        notional += qty * limit * multiplier
+        sym = str(row.get("symbol") or req.get("symbol") or "").strip().upper()
+        if sym and sym not in last_symbol:
+            last_symbol[sym] = int(row.get("ts") or 0)
+    return {
+        "day_start_ms": day_start,
+        "orders_count": count,
+        "notional": round(notional, 6),
+        "last_order_ts_by_symbol": last_symbol,
+    }
 
 
 def submit_live_order(
@@ -961,13 +1183,62 @@ def submit_live_order(
                 "Real-money orders need explicit confirmation. Tick the real-money confirmation box and retry."
             )
         norm_symbol, norm_class, _tif = normalize_live_symbol(symbol, cls)
-        cap = gateway.max_order_notional()
+        env_source = getattr(gateway, "_env", os.environ)
+        limits = live_limits(env_source)
+        cap = float(limits["max_order_notional"])
         multiplier = 100.0 if norm_class == "us_option" else 1.0
         order_notional = qty * limit * multiplier
         if order_notional > cap + 1e-9:
             raise ValueError(
                 f"order notional {order_notional:,.2f} exceeds the live max order limit {cap:,.2f}; "
                 "change DESK_LIVE_MAX_NOTIONAL on the server only if intended"
+            )
+        if norm_class == "us_option":
+            if open_close == "open" and side == "sell":
+                raise ValueError(
+                    "defined-risk cap: opening short single-leg options has undefined loss; "
+                    "only long options and closing orders are allowed"
+                )
+            if abs(qty - round(qty)) > 1e-9:
+                raise ValueError("option quantity must be a whole number of contracts")
+            if int(round(qty)) > int(limits["options_max_contracts"]):
+                raise ValueError(
+                    f"defined-risk cap: {int(round(qty))} contract(s) exceed the live options max "
+                    f"{int(limits['options_max_contracts'])} contracts"
+                )
+            expiry = _option_expiry_date(norm_symbol)
+            today = datetime.now(timezone.utc).date().isoformat()
+            if expiry is None:
+                raise ValueError("could not read the option expiry from the OCC symbol")
+            if expiry < today:
+                raise ValueError(f"defined-risk cap: option contract expired on {expiry}")
+            max_loss = qty * limit * 100.0
+            if side == "buy" or open_close == "open":
+                if max_loss > float(limits["options_max_loss"]) + 1e-9:
+                    raise ValueError(
+                        f"defined-risk cap: option max loss {max_loss:,.2f} exceeds the live options "
+                        f"max loss {float(limits['options_max_loss']):,.2f}; "
+                        "change DESK_LIVE_OPTIONS_MAX_LOSS on the server only if intended"
+                    )
+        usage = live_usage_today(db, broker, mode=mode)
+        if int(usage["orders_count"]) >= int(limits["max_orders_per_day"]):
+            raise ValueError(
+                f"live daily order cap reached ({usage['orders_count']}/{int(limits['max_orders_per_day'])}); "
+                "change DESK_LIVE_MAX_ORDERS_PER_DAY on the server only if intended"
+            )
+        if float(usage["notional"]) + order_notional > float(limits["max_daily_notional"]) + 1e-9:
+            raise ValueError(
+                f"live daily notional {float(usage['notional']) + order_notional:,.2f} exceeds the daily cap "
+                f"{float(limits['max_daily_notional']):,.2f}; "
+                "change DESK_LIVE_DAILY_MAX_NOTIONAL on the server only if intended"
+            )
+        cooldown = float(limits["symbol_cooldown_seconds"])
+        last_symbol_ts = int((usage.get("last_order_ts_by_symbol") or {}).get(norm_symbol.upper()) or 0)
+        if cooldown > 0 and last_symbol_ts and int(utc_now_ms()) - last_symbol_ts < int(cooldown * 1000):
+            remaining = int(cooldown - (int(utc_now_ms()) - last_symbol_ts) / 1000)
+            raise ValueError(
+                f"symbol cooldown active for {norm_symbol}: wait {max(1, remaining)}s "
+                f"(DESK_LIVE_SYMBOL_COOLDOWN_SECONDS={cooldown:g})"
             )
     except Exception as exc:
         # The gateway is unlocked and the session is armed, so validation rejections are audited too.
@@ -1052,8 +1323,10 @@ __all__ = [
     "PUBLIC_TOKEN_VALIDITY_MINUTES",
     "PublicComGateway",
     "gateway_from_env",
+    "live_limits",
     "live_max_order_notional",
     "live_readiness",
+    "live_usage_today",
     "normalize_live_symbol",
     "recent_audits",
     "selected_live_broker",

@@ -16,7 +16,9 @@ def is_ml_template(template: str) -> bool:
 
 
 def strategy_family(template: str) -> str:
-    """Return 'ml' for machine-learning templates and 'rule' for the baseline templates."""
+    """Return 'ml' for machine-learning templates, 'research' for lab promotions, else 'rule'."""
+    if str(template) == "research_lab":
+        return "research"
     return "ml" if is_ml_template(template) else "rule"
 
 

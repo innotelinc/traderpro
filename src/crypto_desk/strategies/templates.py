@@ -102,6 +102,15 @@ def describe_template(spec: StrategySpec) -> str:
             f"Buy when hourly news sentiment > {p['sentiment_threshold']} and close > SMA({p['trend_window']}). "
             f"Exit when sentiment turns negative or close falls below SMA({p['trend_window']})."
         )
+    if spec.template == "research_lab":
+        wf = p.get("walk_forward") or {}
+        return (
+            f"Promoted Research Lab model {p.get('model')} on {p.get('symbol')} ({p.get('timeframe')}). "
+            f"Causal features with a {float(p.get('threshold', 0.55)):.2f} probability threshold; "
+            f"fees {float(p.get('fee_bps', 10.0)):g} bps and slippage {float(p.get('slippage_bps', 5.0)):g} bps. "
+            f"Holdout return {float((p.get('holdout') or {}).get('strategy_return', 0.0)):.2%}, "
+            f"walk-forward return {float(wf.get('strategy_return', 0.0)):.2%}."
+        )
     if spec.template == "ml_logistic":
         hurdle = float(p.get("cost_hurdle_bps", 50.0))
         hold = int(p.get("hold_bars", p["horizon"]))
@@ -265,6 +274,53 @@ def generate_signals(df: pd.DataFrame, spec: StrategySpec) -> pd.Series:
                     pos = 0
                     held = 0
             target[i] = pos
+
+    elif t == "research_lab":
+        from ..terminal.research_lab import (
+            FEATURE_COLS,
+            predict_from_artifact,
+            research_features_from_close,
+        )
+
+        frames = research_features_from_close(pd.Series(close, index=df.index))
+        model_name = str(p.get("model") or "")
+        threshold = float(p.get("threshold", 0.55))
+        warmup_cols = ["ret_1", "ret_5", "ret_10", "trend_fast", "trend_slow", "_sma10", "_vol_10", "_vol_60"]
+        valid = frames.loc[:, warmup_cols].notna().all(axis=1).to_numpy()
+        if model_name == "tabular_q_learning":
+            q_table = p.get("q_table") or []
+            action_long: dict[int, int] = {}
+            for idx, row in enumerate(q_table):
+                # Match the lab's np.argmax: a tie stays flat.
+                action_long[idx] = 1 if float(row.get("q_long", 0.0)) > float(row.get("q_flat", 0.0)) else 0
+            trend = (close > frames["_sma10"].to_numpy(dtype=float)).astype(int) * 4
+            mom = (frames["ret_5"].fillna(0.0).to_numpy(dtype=float) > 0).astype(int) * 2
+            vol10 = frames["_vol_10"].to_numpy(dtype=float)
+            vol60 = frames["_vol_60"].to_numpy(dtype=float)
+            calm = np.where(np.isfinite(vol10) & np.isfinite(vol60), (vol10 <= vol60).astype(int), 1)
+            base_state = trend + mom + calm
+            pos = 0
+            for i in range(n):
+                if not bool(valid[i]):
+                    target[i] = 0.0
+                    continue
+                idx = int(base_state[i]) * 2 + pos
+                pos = int(action_long.get(idx, 0))
+                target[i] = pos
+        else:
+            artifact = p.get("artifact") or {}
+            if not isinstance(artifact, dict) or not artifact:
+                raise ValueError("research_lab strategy is missing its model artifact")
+            x = frames.loc[:, list(FEATURE_COLS)].copy()
+            x["ret_5"] = x["ret_5"].fillna(0.0)
+            x["ret_10"] = x["ret_10"].fillna(0.0)
+            x["ret_1"] = x["ret_1"].fillna(0.0)
+            x["trend_fast"] = x["trend_fast"].fillna(0.0)
+            x["trend_slow"] = x["trend_slow"].fillna(0.0)
+            x["vol_ratio"] = x["vol_ratio"].fillna(1.0)
+            x["rsi_pos"] = x["rsi_pos"].fillna(0.0)
+            proba = predict_from_artifact(artifact, x.to_numpy(dtype=float))
+            target = ((np.asarray(proba) >= threshold) & valid).astype(float)
 
     else:
         raise ValueError(f"Unknown strategy template: {t!r}")

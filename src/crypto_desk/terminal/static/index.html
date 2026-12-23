@@ -347,6 +347,10 @@
         </div>
       </div>
       <div id="pf-topline" class="kpi-grid"><div class="card empty">Loading paper books topline…</div></div>
+      <div class="card" id="pf-live-recon-card">
+        <div class="card-head"><div><h2>Live brokerage reconciliation (read-only)</h2><p class="card-sub">Public.com positions, open orders, fills, cash, and credential health from the background sync. Drift and stale-data warnings are shown; no live orders are sent.</p></div><div class="head-actions"><span id="pf-live-recon-badge" class="badge badge-locked">LOADING</span><button id="pf-live-sync-btn" class="btn btn-ghost btn-sm" type="button">Sync now (read-only)</button></div></div>
+        <div id="pf-live-recon"><div class="empty">Loading live reconciliation…</div></div>
+      </div>
       <div class="section-title"><h2>Strategy paper account</h2><span class="chip chip-muted">Validated strategies only · simulated</span></div>
       <div id="pf-paper-cards" class="kpi-grid"></div>
       <div class="grid-2">
@@ -508,15 +512,17 @@
         </div>
       </div>
       <div class="card">
-        <div class="card-head"><div><h2>Research lab: RL agent &amp; model zoo</h2><p class="card-sub">Public candle research only. Causal features, 70/30 holdout split, one-way cost on each position change. No look-ahead.</p></div></div>
-        <div class="toolbar">
+        <div class="card-head"><div><h2>Research lab: walk-forward, fees &amp; model zoo</h2><p class="card-sub">Public candle research only. Causal features, 70/30 holdout split plus expanding walk-forward folds, fees and slippage on every position change. Holdout gates are shown for every model; only passing models can be promoted to paper trading. No look-ahead, no live orders.</p></div></div>
+        <div class="toolbar lab-toolbar">
           <select id="lab-asset" aria-label="Lab asset class"><option value="crypto">Crypto</option><option value="stock">Stock</option><option value="etf">ETF</option></select>
           <input id="lab-symbol" class="search-input" type="text" value="BTC/USDT" placeholder="BTC/USDT or AAPL" aria-label="Lab symbol">
           <select id="lab-timeframe" aria-label="Lab timeframe"><option value="15m">15m</option><option value="1h">1h</option><option value="4h">4h</option><option value="1d" selected>1d</option></select>
+          <label class="lab-num">Fee bps <input id="lab-fee" type="number" min="0" max="500" step="0.5" value="10" aria-label="Fee bps"></label>
+          <label class="lab-num">Slippage bps <input id="lab-slip" type="number" min="0" max="500" step="0.5" value="5" aria-label="Slippage bps"></label>
           <button id="lab-run-btn" class="btn btn-primary" type="button">Run lab</button>
         </div>
         <div id="lab-meta" class="meta-line"></div>
-        <div id="lab-out"><div class="empty">Choose a symbol and run the lab to compare the Q-learning agent and prediction models on the holdout window.</div></div>
+        <div id="lab-out"><div class="empty">Choose a symbol and run the lab to compare the Q-learning agent and prediction models on the holdout window, walk-forward folds, and holdout gates.</div></div>
       </div>
       <div class="card">
         <div class="card-head"><div><h2>Global pulse</h2><p class="card-sub">Stored public RSS headlines with lexicon sentiment and a summary strip.</p></div></div>
@@ -551,6 +557,15 @@
       </div>
       <div id="live-meta" class="meta-line"></div>
       <div id="live-kpis" class="kpi-grid"><div class="card empty">Loading live account…</div></div>
+      <div class="card" id="live-recon-card">
+        <div class="card-head"><div><h2>Read-only reconciliation sync</h2><p class="card-sub">Public.com positions, open orders, fills, cash, and credential health synced by the background loop. Stale-data and drift warnings appear here.</p></div><div class="head-actions"><span id="live-recon-badge" class="badge badge-locked">LOADING</span><button id="lv-sync-btn" class="btn btn-ghost btn-sm" type="button">Sync now (read-only)</button></div></div>
+        <div id="live-recon-summary" class="stack"><div class="empty">Loading reconciliation state…</div></div>
+        <div id="live-recon-warnings" class="recon-warnings"></div>
+        <div class="grid-2">
+          <div><h3 class="subhead">Open orders</h3><div id="live-open-orders" class="table-wrap"><div class="empty">No open orders.</div></div></div>
+          <div><h3 class="subhead">Fills</h3><div id="live-fills" class="table-wrap"><div class="empty">No fills.</div></div></div>
+        </div>
+      </div>
       <div class="card">
         <div class="card-head"><div><h2>Live account analysis</h2><p class="card-sub">Checks and affordability use the broker snapshot, buying power, options level, latest Sniper scan, and watchlist quotes.</p></div><span id="live-analysis-badge" class="badge badge-locked">LOADING</span></div>
         <div id="live-analysis-checks" class="stack"><div class="empty">Loading analysis…</div></div>
@@ -559,6 +574,11 @@
       <div class="card">
         <div class="card-head"><div><h2>What fits this account</h2><p class="card-sub">Whole-unit cost for stocks and ETFs; fractional units for crypto. Prefill the live ticket from any row, including SPCX, AMD, or a top Sniper setup.</p></div></div>
         <div id="live-analysis-opps" class="table-wrap"><div class="empty">Loading opportunities…</div></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Single-leg options for this account</h2><p class="card-sub">Premium per share and per contract (100x), breakeven, defined max loss, expiry, and contracts that fit the usable budget and defined-risk cap. Read-only; prefill only works for OCC stock option symbols.</p></div></div>
+        <div id="live-option-contracts" class="table-wrap"><div class="empty">Loading option affordability…</div></div>
+        <div id="live-option-note" class="fine-print"></div>
       </div>
       <div class="grid-2">
         <div class="card">

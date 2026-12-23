@@ -176,6 +176,7 @@ class FakeProviders:
             if matches:
                 selected = matches[0]
         dte = max(0, int(round((selected - now) / day_ms)))
+        prefix = str(underlying or "AAPL").upper().replace("-USD", "").split("-")[0] or "AAPL"
         return {
             "underlying": underlying,
             "asset_class": "crypto_option" if is_crypto else "stock_option",
@@ -191,8 +192,18 @@ class FakeProviders:
             "idea_detail": "Fake option chain for tests.",
             "tags": ["Mid IV"],
             "contracts": [
-                {"contract": "FAKE-C", "strike": spot, "side": "call", "expiration": selected},
-                {"contract": "FAKE-P", "strike": spot, "side": "put", "expiration": selected},
+                {"contract": (f"{prefix}270115C00100000" if not is_crypto else "BTC-USD-FAKE-C"), "strike": spot, "side": "call", "expiration": selected, "dte": dte,
+                 "bid": 2.40, "ask": 2.60, "mid": 2.50, "last": 2.52, "underlying_price": spot,
+                 "volume": 100, "open_interest": 500, "iv": 0.55, "underlying": underlying},
+                {"contract": (f"{prefix}270115P00100000" if not is_crypto else "BTC-USD-FAKE-P"), "strike": spot, "side": "put", "expiration": selected, "dte": dte,
+                 "bid": 2.10, "ask": 2.30, "mid": 2.20, "last": 2.22, "underlying_price": spot,
+                 "volume": 80, "open_interest": 450, "iv": 0.58, "underlying": underlying},
+                {"contract": (f"{prefix}270115C00105000" if not is_crypto else "BTC-USD-FAKE-C2"), "strike": spot * 1.05, "side": "call", "expiration": selected, "dte": dte,
+                 "bid": 0.14, "ask": 0.15, "mid": 0.145, "last": 0.15, "underlying_price": spot,
+                 "volume": 50, "open_interest": 300, "iv": 0.50, "underlying": underlying},
+                {"contract": (f"{prefix}270115P00095000" if not is_crypto else "BTC-USD-FAKE-P2"), "strike": spot * 0.95, "side": "put", "expiration": selected, "dte": dte,
+                 "bid": 0.10, "ask": 0.12, "mid": 0.11, "last": 0.12, "underlying_price": spot,
+                 "volume": 40, "open_interest": 250, "iv": 0.52, "underlying": underlying},
             ],
             "expiration": selected,
             "expirations": expirations,

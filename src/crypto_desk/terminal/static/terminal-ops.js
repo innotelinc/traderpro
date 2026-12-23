@@ -201,24 +201,76 @@
     return '<td class="num ' + (x > 0 ? 'pos' : x < 0 ? 'neg' : '') + '">' + esc(fmtPct(value, 2, true)) + '</td>';
   }
 
+  function labGateValue(g) {
+    const key = String(g.key || '');
+    const value = g.value;
+    if (value === null || value === undefined) return '—';
+    if (key.includes('return') || key.includes('drawdown')) return fmtPct(value, 2, key.includes('return'));
+    if (typeof value === 'number') return fmtNum(value, 2);
+    return String(value);
+  }
+
+  function labGateHtml(gates) {
+    return '<details class="gate-details"><summary>' + gates.filter((g) => g.passed).length + '/' + gates.length + ' gates</summary><ul class="gate-list">' +
+      gates.map((g) => '<li class="' + (g.passed ? 'pass' : 'fail') + '"><strong>' + esc(g.passed ? 'PASS' : 'FAIL') + '</strong> ' +
+        esc(g.label || g.key) + ' · ' + esc(labGateValue(g)) + ' <span class="muted">(need ' + esc(g.threshold || '') + ')</span></li>').join('') +
+      '</ul></details>';
+  }
+
+  function labPromoteButton(model, eligible, gates) {
+    if (eligible) {
+      return '<button class="btn btn-primary btn-sm" type="button" data-lab-promote="' + esc(model) + '">Promote to paper</button>';
+    }
+    const failed = (gates || []).filter((g) => !g.passed).length;
+    return '<span class="badge badge-error" title="All holdout and walk-forward gates must pass">BLOCKED · ' + failed + ' gate(s)</span>';
+  }
+
+  function renderLabPromotion() {
+    const promo = state.labPromotion;
+    if (!promo) return '';
+    if (promo.error) {
+      return '<div class="preview-box bad" style="margin-bottom:0.7rem"><div class="preview-head"><strong>Promotion blocked</strong><span class="badge badge-error">REFUSED</span></div>' +
+        '<div class="fine-print neg">' + esc(promo.error) + '</div></div>';
+    }
+    const rule = promo.rule || {};
+    const cond = rule.conditions || {};
+    return '<div class="preview-box ok" style="margin-bottom:0.7rem"><div class="preview-head"><strong>Promoted to paper: ' + esc(promo.model) + ' on ' + esc(promo.symbol) + '</strong>' +
+      '<span class="badge badge-ok">PAPER ONLY</span></div>' +
+      '<div class="fine-print">Strategy <span class="contract-cell">' + esc((promo.strategy || {}).strategy_id || '') + '</span> · validation ' + esc(promo.validation_id || '') + '</div>' +
+      '<div class="fine-print">Automation rule: ' + esc(rule.name || '—') + ' · ' + esc(rule.enabled ? 'enabled' : 'paused') +
+      ((promo.paper_ready === false && promo.paper_ready_reason) ? ' · ' + esc(promo.paper_ready_reason) : '') +
+      ' · max $' + esc(String(cond.paper_max_order_notional !== undefined ? cond.paper_max_order_notional : 250)) + '/order, ' +
+      esc(String(cond.paper_max_orders_per_run !== undefined ? cond.paper_max_orders_per_run : 1)) + '/run, ' +
+      esc(String(cond.paper_max_orders_per_day !== undefined ? cond.paper_max_orders_per_day : 2)) + '/day · no live orders</div></div>';
+  }
+
   function renderLab(r) {
     const meta = $('#lab-meta');
     const out = $('#lab-out');
+    if (state.lastLab) state.lastLab.result = r;
     if (meta) {
+      const wf = r.walk_forward || {};
       meta.textContent = r.symbol + ' · ' + String(r.timeframe || '').toUpperCase() + ' · ' + fmtInt(r.bars) + ' bars · ' +
-        fmtInt(r.train_rows) + ' train / ' + fmtInt(r.test_rows) + ' holdout rows · cost ' + fmtNum(r.cost_bps, 1) + ' bps per change';
+        fmtInt(r.train_rows) + ' train / ' + fmtInt(r.test_rows) + ' holdout rows · fees ' + fmtNum(r.fee_bps, 1) +
+        ' bps + slippage ' + fmtNum(r.slippage_bps, 1) + ' bps = ' + fmtNum(r.cost_bps, 1) + ' bps per change · walk-forward ' +
+        fmtInt(wf.n_folds) + ' fold(s)';
     }
     if (!out) return;
     const models = r.models || [];
-    const modelRows = models.map((m) =>
-      '<tr><td><strong>' + esc(m.name) + '</strong><div class="fine-print">' + esc(m.description || '') + '</div></td>' +
-      '<td class="num">' + esc(fmtPct(m.accuracy, 1, false)) + '</td>' + signedLabCell(m.strategy_return) +
-      signedLabCell(m.buy_hold_return) +
-      '<td class="num">' + esc(fmtPct(m.max_drawdown, 2, false)) + '</td><td class="num">' + esc(fmtInt(m.trades)) + '</td>' +
-      '<td class="num">' + esc(fmtInt(m.long_bars)) + '</td></tr>').join('');
+    const modelRows = models.map((m) => {
+      const wf = m.walk_forward || {};
+      return '<tr><td><strong>' + esc(m.name) + '</strong><div class="fine-print">' + esc(m.description || '') + '</div>' + labGateHtml(m.gates || []) + '</td>' +
+        '<td class="num">' + esc(fmtPct(m.accuracy, 1, false)) + '</td>' + signedLabCell(m.strategy_return) +
+        '<td class="num ' + (num(wf.strategy_return) > 0 ? 'pos' : num(wf.strategy_return) < 0 ? 'neg' : '') + '">' + esc(fmtPct(wf.strategy_return, 2, true)) + '</td>' +
+        signedLabCell(m.buy_hold_return) +
+        '<td class="num">' + esc(fmtPct(m.max_drawdown, 2, false)) + '</td><td class="num">' + esc(fmtInt(m.trades)) + '</td>' +
+        '<td>' + labPromoteButton(m.name, !!m.eligible_for_promotion, m.gates || []) + '</td></tr>';
+    }).join('');
     const rl = r.rl || {};
+    const rlwf = rl.walk_forward || {};
     const rlRows = [
       ['Strategy return (holdout)', fmtPct(rl.strategy_return, 2, true), num(rl.strategy_return)],
+      ['Walk-forward return (' + fmtInt(rlwf.n_folds) + ' fold)', fmtPct(rlwf.strategy_return, 2, true), num(rlwf.strategy_return)],
       ['Buy & hold (holdout)', fmtPct(rl.buy_hold_return, 2, true), num(rl.buy_hold_return)],
       ['Max drawdown', fmtPct(rl.max_drawdown, 2, false), null],
       ['Trades / long bars', fmtInt(rl.trades) + ' / ' + fmtInt(rl.long_bars), null],
@@ -231,15 +283,27 @@
       .slice(0, 16)
       .map((q) => '<tr><td>' + esc(q.state) + '</td><td class="num">' + esc(fmtNum(q.q_flat, 4)) + '</td><td class="num">' + esc(fmtNum(q.q_long, 4)) + '</td><td>' + esc(q.action) + '</td></tr>')
       .join('');
-    out.innerHTML =
+    const wfRows = models.map((m) => {
+      const wf = m.walk_forward || {};
+      return '<tr><td><strong>' + esc(m.name) + '</strong></td><td class="num">' + esc(fmtInt(wf.n_folds)) + '</td>' +
+        '<td class="num">' + esc(fmtPct(wf.strategy_return, 2, true)) + '</td><td class="num">' + esc(fmtPct(wf.buy_hold_return, 2, true)) + '</td>' +
+        '<td class="num">' + esc(fmtNum(wf.sharpe)) + '</td><td class="num">' + esc(fmtInt(wf.trades)) + '</td></tr>';
+    }).join('');
+    const wfRowsRl = '<tr><td><strong>tabular_q_learning</strong></td><td class="num">' + esc(fmtInt(rlwf.n_folds)) + '</td>' +
+      '<td class="num">' + esc(fmtPct(rlwf.strategy_return, 2, true)) + '</td><td class="num">' + esc(fmtPct(rlwf.buy_hold_return, 2, true)) + '</td>' +
+      '<td class="num">' + esc(fmtNum(rlwf.sharpe)) + '</td><td class="num">' + esc(fmtInt(rlwf.trades)) + '</td></tr>';
+    out.innerHTML = renderLabPromotion() +
       '<div class="grid-2">' +
-        '<div><h3 style="font-size:0.9rem;margin:0 0 0.4rem">Prediction model zoo</h3><div class="table-wrap"><table class="data-table"><thead><tr><th>Model</th><th class="num">Accuracy</th><th class="num">Strategy</th><th class="num">Buy &amp; hold</th><th class="num">Max DD</th><th class="num">Trades</th><th class="num">Long bars</th></tr></thead><tbody>' + modelRows + '</tbody></table></div></div>' +
-        '<div><h3 style="font-size:0.9rem;margin:0 0 0.4rem">Tabular Q-learning agent</h3><div class="table-wrap"><table class="data-table"><tbody>' +
+        '<div><h3 class="subhead">Prediction model zoo &amp; holdout gates</h3><div class="table-wrap"><table class="data-table"><thead><tr><th>Model</th><th class="num">Accuracy</th><th class="num">Holdout</th><th class="num">Walk-forward</th><th class="num">Buy &amp; hold</th><th class="num">Max DD</th><th class="num">Trades</th><th>Paper promotion</th></tr></thead><tbody>' + modelRows + '</tbody></table></div></div>' +
+        '<div><h3 class="subhead">Tabular Q-learning agent</h3><div class="table-wrap"><table class="data-table"><tbody>' +
           rlRows.map((x) => '<tr><td>' + esc(x[0]) + '</td><td class="num ' + (x[2] !== null && x[2] > 0 ? 'pos' : x[2] !== null && x[2] < 0 ? 'neg' : '') + '">' + esc(x[1]) + '</td></tr>').join('') +
         '</tbody></table></div>' +
+        '<div class="lab-gate-wrap">' + labGateHtml(rl.gates || []) + '<div style="margin-top:0.5rem">' + labPromoteButton('tabular_q_learning', !!rl.eligible_for_promotion, rl.gates || []) + '</div></div>' +
         (qRows ? '<details class="fine-print" style="margin-top:0.5rem"><summary>Q-table actions (non-trivial states)</summary><div class="table-wrap"><table class="data-table"><thead><tr><th>State</th><th class="num">Q flat</th><th class="num">Q long</th><th>Action</th></tr></thead><tbody>' + qRows + '</tbody></table></div></details>' : '') +
         '</div>' +
       '</div>' +
+      '<h3 class="subhead" style="margin-top:0.9rem">Walk-forward folds (fees + slippage on every position change)</h3>' +
+      '<div class="table-wrap"><table class="data-table"><thead><tr><th>Model</th><th class="num">Folds</th><th class="num">WF return</th><th class="num">WF buy &amp; hold</th><th class="num">WF Sharpe</th><th class="num">WF trades</th></tr></thead><tbody>' + wfRows + wfRowsRl + '</tbody></table></div>' +
       '<div class="fine-print" style="margin-top:0.5rem">' + esc(r.note || '') + ' · features: ' + esc((r.features || []).join(', ')) + '</div>';
   }
 
@@ -248,15 +312,24 @@
     const asset = $('#lab-asset') ? $('#lab-asset').value : 'crypto';
     const symbol = $('#lab-symbol') ? $('#lab-symbol').value.trim() : '';
     const tf = $('#lab-timeframe') ? $('#lab-timeframe').value : '1d';
+    const fee = num($('#lab-fee') ? $('#lab-fee').value : 10);
+    const slip = num($('#lab-slip') ? $('#lab-slip').value : 5);
     if (!symbol) { toast('Enter a lab symbol.', 'err'); return; }
+    if (fee === null || slip === null || fee < 0 || slip < 0 || fee > 500 || slip > 500) {
+      toast('Fee and slippage must be between 0 and 500 bps.', 'err');
+      return;
+    }
     const meta = $('#lab-meta');
     const out = $('#lab-out');
-    if (meta) meta.textContent = 'Training and evaluating on public candles…';
-    if (out) out.innerHTML = '<div class="empty">Running research lab…</div>';
+    if (meta) meta.textContent = 'Running walk-forward research on public candles…';
+    if (out) out.innerHTML = '<div class="empty">Running research lab with fees and slippage…</div>';
     await withBusy(btn, 'Running…', async () => {
       try {
         const r = await api('/api/terminal/research/lab?symbol=' + encodeURIComponent(symbol) +
-          '&asset_class=' + encodeURIComponent(asset) + '&timeframe=' + encodeURIComponent(tf));
+          '&asset_class=' + encodeURIComponent(asset) + '&timeframe=' + encodeURIComponent(tf) +
+          '&fee_bps=' + encodeURIComponent(String(fee)) + '&slippage_bps=' + encodeURIComponent(String(slip)));
+        state.lastLab = { result: r, fee: fee, slip: slip };
+        state.labPromotion = null;
         renderLab(r);
       } catch (err) {
         if (meta) meta.textContent = '';
@@ -266,7 +339,103 @@
     });
   }
 
+  async function promoteLabModel(btn, model) {
+    const last = state.lastLab;
+    if (!last || !last.result) { toast('Run the lab again before promoting.', 'err'); return; }
+    const r = last.result;
+    await withBusy(btn, 'Promoting…', async () => {
+      try {
+        const res = await api('/api/terminal/research/promote', {
+          method: 'POST',
+          body: {
+            symbol: r.symbol, asset_class: r.asset_class, timeframe: r.timeframe, model: model,
+            fee_bps: last.fee, slippage_bps: last.slip,
+          },
+        });
+        state.labPromotion = res;
+        toast('Promoted to paper strategy and capped paper rule (no live orders).', 'ok');
+        renderLab(r);
+        reloadSummary().catch(() => {});
+        if (state.research) loadResearch().catch(() => {});
+      } catch (err) {
+        state.labPromotion = { error: err.message };
+        renderLab(r);
+        toast(err.message, 'err');
+      }
+    });
+  }
+
+  // ================================================================ live reconciliation helpers
+  function reconBadge(recon) {
+    const status = String((recon && recon.status) || 'unknown');
+    if (status === 'ok' && recon && recon.ok) return { text: 'SYNCED · READ-ONLY', cls: 'badge badge-ok' };
+    if (status === 'stale') return { text: 'STALE DATA', cls: 'badge badge-warn' };
+    if (status === 'failed') return { text: 'SYNC FAILED', cls: 'badge badge-error' };
+    if (status === 'not_configured') return { text: 'NOT CONFIGURED', cls: 'badge badge-locked' };
+    return { text: String(status || 'unknown').toUpperCase(), cls: 'badge badge-neutral' };
+  }
+
+  function reconSummaryHtml(recon) {
+    if (!recon) return '<div class="empty">No reconciliation state yet.</div>';
+    const cred = recon.credential_health || {};
+    const age = recon.age_seconds === null || recon.age_seconds === undefined ? '—' : fmtInt(recon.age_seconds) + 's ago';
+    const rows = [
+      stackRow('Sync status', '<span class="badge ' + (recon.stale ? 'badge-warn' : recon.credential_ok ? 'badge-ok' : 'badge-error') + '">' + esc(recon.stale ? 'STALE' : recon.credential_ok ? 'FRESH' : 'FAILED') + '</span> <span class="card-sub">' + (recon.cached ? 'cached view · ' : '') + 'read-only</span>'),
+      stackRow('Credential health', (cred.ok ? '<span class="badge badge-ok">OK</span> ' : '<span class="badge badge-error">CHECK</span> ') + '<span class="card-sub">' + esc(cred.message || '—') + '</span>'),
+      stackRow('Last successful sync', '<span class="mono">' + esc(recon.last_success_at ? fmtTs(recon.last_success_at) : 'never') + '</span> <span class="card-sub">' + (recon.last_success_at ? '(' + esc(age) + ')' : '') + '</span>'),
+      stackRow('Cash / buying power / equity', '<span class="mono">' + esc(fmtMoney(recon.cash)) + ' · ' + esc(fmtMoney(recon.buying_power)) + ' · ' + esc(fmtMoney(recon.equity)) + '</span>'),
+      stackRow('Synced records', '<span class="mono">' + esc(String((recon.positions || []).length)) + ' position(s) · ' + esc(String(recon.open_orders_count || (recon.open_orders || []).length)) + ' open order(s) · ' + esc(String((recon.fills || []).length)) + ' fill(s)</span>'),
+      stackRow('Sync cadence', '<span class="card-sub">every ' + esc(String(recon.interval_seconds || 60)) + 's · stale after ' + esc(String(recon.stale_after_seconds || 180)) + 's · read-only loop, no live orders</span>'),
+    ];
+    return rows.join('');
+  }
+
+  function reconWarningsHtml(recon) {
+    const warns = (recon && recon.warnings) || [];
+    if (!warns.length) return '<div class="fine-print pos">No stale-data or drift warnings.</div>';
+    return '<div class="fine-print warn"><strong>Warnings</strong></div><ul class="recon-list">' + warns.map((w) => '<li>' + esc(w) + '</li>').join('') + '</ul>';
+  }
+
+  function reconOrdersHtml(recon) {
+    const rows = (recon && recon.open_orders) || [];
+    if (!rows.length) return '<div class="empty">No open orders reported by the broker.</div>';
+    return '<table class="data-table"><thead><tr><th>Symbol</th><th>Side</th><th>Status</th><th class="num">Qty</th><th class="num">Limit</th><th>Order</th></tr></thead><tbody>' +
+      rows.slice(0, 12).map((o) => '<tr><td><strong>' + esc(o.symbol || '—') + '</strong></td><td>' + esc(String(o.side || '—').toUpperCase()) + '</td>' +
+        '<td>' + esc(String(o.status || '—').toUpperCase()) + '</td><td class="num">' + esc(fmtQty(o.quantity)) + '</td>' +
+        '<td class="num">' + esc(fmtPrice(o.limit_price)) + '</td><td class="contract-cell" title="' + esc(o.order_id || '') + '">' + esc(o.order_id || '—') + '</td></tr>').join('') + '</tbody></table>';
+  }
+
+  function reconFillsHtml(recon) {
+    const rows = (recon && recon.fills) || [];
+    if (!rows.length) return '<div class="empty">No fills reported by the broker.</div>';
+    return '<table class="data-table"><thead><tr><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Fill price</th><th>Status</th><th>When</th></tr></thead><tbody>' +
+      rows.slice(0, 12).map((f) => '<tr><td><strong>' + esc(f.symbol || '—') + '</strong></td><td>' + esc(String(f.side || '—').toUpperCase()) + '</td>' +
+        '<td class="num">' + esc(fmtQty(f.quantity)) + '</td><td class="num">' + esc(fmtPrice(f.price)) + '</td>' +
+        '<td>' + esc(String(f.status || '—').toUpperCase()) + '</td><td class="nowrap">' + esc(f.ts ? fmtTs(f.ts) : '—') + '</td></tr>').join('') + '</tbody></table>';
+  }
+
+  function setReconBadge(el, recon) {
+    if (!el) return;
+    const b = reconBadge(recon);
+    el.textContent = b.text;
+    el.className = b.cls;
+  }
+
+  TP.reconBlocks = { summaryHtml: reconSummaryHtml, warningsHtml: reconWarningsHtml, ordersHtml: reconOrdersHtml, fillsHtml: reconFillsHtml, badge: reconBadge, setBadge: setReconBadge };
+
   // ================================================================ live trading view
+  function renderLiveRecon(recon) {
+    setReconBadge($('#live-recon-badge'), recon);
+    const summaryEl = $('#live-recon-summary');
+    if (summaryEl) summaryEl.innerHTML = reconSummaryHtml(recon);
+    const warnEl = $('#live-recon-warnings');
+    if (warnEl) warnEl.innerHTML = reconWarningsHtml(recon);
+    const ordersEl = $('#live-open-orders');
+    if (ordersEl) ordersEl.innerHTML = reconOrdersHtml(recon);
+    const fillsEl = $('#live-fills');
+    if (fillsEl) fillsEl.innerHTML = reconFillsHtml(recon);
+  }
+
   function liveCheckBadge(status) {
     const s = String(status || '');
     if (s === 'ok') return '<span class="badge badge-ok">OK</span>';
@@ -306,6 +475,7 @@
     const verified = !!live.verified_with_credentials;
     const wa = (state.summary && state.summary.write_access) || { allowed: false };
 
+    const recon = data.reconciliation || {};
     const meta = $('#live-meta');
     if (meta) {
       const parts = [brokerLabel + (live.real_money ? ' · live (real money)' : live.environment === 'paper' ? ' · Alpaca paper endpoint' : ' · locked')];
@@ -314,8 +484,11 @@
       if (armed) parts.push('session armed · ' + remaining + 's left');
       else if (live.submit_unlocked) parts.push('session not armed');
       parts.push('mode: ' + (live.mode_label || 'Locked'));
-      meta.innerHTML = esc(parts.join(' · ')) + '<br><span class="fine-print">Account snapshot is cached briefly; use Refresh account for a new broker read.' +
-        (wa.allowed ? '' : ' Live actions need the admin token.') + '</span>';
+      meta.innerHTML = esc(parts.join(' · ')) + '<br><span class="fine-print">Read-only reconciliation sync: ' +
+        esc(recon.last_success_at ? 'last success ' + fmtTs(recon.last_success_at) + (recon.cached ? ' (cached)' : '') : 'no successful sync yet') +
+        (recon.stale ? ' · <strong class="warn">STALE DATA</strong>' : '') +
+        ((recon.drift_warnings || []).length ? ' · <strong class="warn">' + esc(String(recon.drift_warnings.length)) + ' drift warning(s)</strong>' : '') +
+        (wa.allowed ? '' : ' · Live actions need the admin token.') + '</span>';
     }
 
     const kpiEl = $('#live-kpis');
@@ -333,6 +506,8 @@
           kpiCard('Session', armed ? 'ARMED' : 'NOT ARMED', live.mode_label || 'Locked');
       }
     }
+
+    renderLiveRecon(recon);
 
     const badge = $('#live-analysis-badge');
     if (badge) {
@@ -386,6 +561,48 @@
         }).join('');
         oppsEl.innerHTML = '<table class="data-table"><thead><tr><th>Symbol</th><th>Asset</th><th>Source</th><th class="num">Price</th><th class="num">1-unit cost</th><th class="num">Units in BP</th><th class="num">Est. cost</th><th>Fit</th><th>Reason</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>';
       }
+    }
+
+    const optEl = $('#live-option-contracts');
+    if (optEl) {
+      const rows = analysis.option_contracts || [];
+      if (!rows.length) {
+        optEl.innerHTML = '<div class="empty">' + esc(acct
+          ? 'No single-leg option contracts were returned for the current watchlist underlyings.'
+          : 'No live account snapshot available.') + '</div>';
+      } else {
+        const html = rows.map((o, idx) => {
+          const wfits = !o.live_ticket_eligible
+            ? '<span class="badge badge-locked">INFO ONLY</span>'
+            : o.fits
+              ? '<span class="badge badge-ok">FITS ' + esc(String(o.contracts_affordable || 0)) + '</span>'
+              : '<span class="badge badge-warn">TOO BIG</span>';
+          const fitCell = !o.live_ticket_eligible
+            ? '—'
+            : o.fits ? esc(String(o.contracts_affordable || 0)) + ' · ' + esc(fmtMoney(o.estimated_cost)) : '0';
+          const sideCls = o.side === 'call' ? 'option-side-call' : 'option-side-put';
+          const expiry = o.expiration ? (o.expiration + (o.dte !== null && o.dte !== undefined ? ' · ' + esc(String(o.dte)) + 'd' : '')) : '—';
+          const prefill = o.live_ticket_eligible
+            ? '<button class="btn btn-ghost btn-sm" type="button" data-live-option-prefill="' + idx + '" data-live-option-contract="' + esc(o.contract || '') + '">Prefill</button>'
+            : '<span class="fine-print">paper/informational only</span>';
+          return '<tr><td class="contract-cell" title="' + esc(o.contract || '') + '"><strong>' + esc(o.underlying || '') + '</strong> ' + esc(o.contract || '') + '</td>' +
+            '<td class="' + sideCls + '">' + esc(String(o.side || '').toUpperCase()) + '</td>' +
+            '<td class="num">' + esc(fmtPrice(o.strike)) + '</td><td class="nowrap">' + expiry + '</td>' +
+            '<td class="num">' + esc(o.premium_per_share === null || o.premium_per_share === undefined ? '—' : '$' + Number(o.premium_per_share).toFixed(2)) + '</td>' +
+            '<td class="num">' + esc(fmtMoney(o.premium_per_contract)) + '</td>' +
+            '<td class="num">' + esc(o.breakeven === null || o.breakeven === undefined ? '—' : fmtPrice(o.breakeven)) + '</td>' +
+            '<td class="num">' + esc(fmtMoney(o.max_loss_per_contract)) + '</td>' +
+            '<td class="num">' + fitCell + '</td>' +
+            '<td>' + wfits + '</td><td class="wrap">' + esc(o.reason || '') + '</td><td>' + prefill + '</td></tr>';
+        }).join('');
+        optEl.innerHTML = '<table class="data-table"><thead><tr><th>Contract</th><th>Side</th><th class="num">Strike</th><th>Expiry</th><th class="num">Premium/sh</th><th class="num">Premium/contract</th><th class="num">Breakeven</th><th class="num">Max loss/contract</th><th class="num">Fit</th><th>Status</th><th>Reason</th><th></th></tr></thead><tbody>' + html + '</tbody></table>';
+      }
+    }
+    const optNote = $('#live-option-note');
+    if (optNote) {
+      const cap = num(basis.options_max_loss_cap);
+      optNote.textContent = 'Usable option budget: ' + fmtMoney(basis.options_budget) + ' = min(order ceiling, defined-risk cap ' + fmtMoney(cap) + '). ' +
+        'Single-leg long options have defined max loss equal to the premium paid. Opening short options is blocked by the guarded ticket.';
     }
 
     const posEl = $('#live-positions');
@@ -523,6 +740,41 @@
       ' Confirm every real-money order.';
     toast(msg, opp.fits_whole_unit ? 'ok' : '');
     try { const card = $('#lv-order-card'); if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (err) { /* ignore */ }
+  }
+
+  function prefillOptionTicket(index) {
+    const data = state.live.overview;
+    const opt = ((data && data.analysis && data.analysis.option_contracts) || [])[Number(index)];
+    if (!opt || !opt.contract) return;
+    if (!opt.live_ticket_eligible) { toast('This contract is informational only; the live ticket accepts OCC stock option symbols.', 'err'); return; }
+    const assetEl = $('#lv-asset');
+    if (assetEl) assetEl.value = 'option';
+    syncLiveAssetFields('lv');
+    const symEl = $('#lv-symbol');
+    if (symEl) symEl.value = String(opt.contract || '');
+    const sideEl = $('#lv-side');
+    if (sideEl) sideEl.value = 'buy';
+    const ocEl = $('#lv-open-close');
+    if (ocEl) ocEl.value = 'open';
+    const qtyEl = $('#lv-qty');
+    if (qtyEl) qtyEl.value = Number(opt.suggested_contracts) > 0 ? String(opt.suggested_contracts) : '1';
+    const limitEl = $('#lv-limit');
+    if (limitEl && opt.premium_per_share) limitEl.value = String(Number(Number(opt.premium_per_share).toFixed(4)));
+    const msg = 'Live option ticket prefilled: ' + opt.contract + ' buy to open · limit ' + fmtPrice(opt.premium_per_share) +
+      ' · max loss ' + fmtMoney(opt.max_loss) + '.';
+    toast(msg, opt.fits ? 'ok' : '');
+    try { const card = $('#lv-order-card'); if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (err) { /* ignore */ }
+  }
+
+  async function syncLiveNow(btn) {
+    await withBusy(btn, 'Syncing…', async () => {
+      try {
+        await api('/api/terminal/live/reconcile', { method: 'POST', body: {} });
+        toast('Read-only reconciliation synced. No live order was sent.', 'ok');
+        if (state.view === 'live') await loadLive(true);
+        else if (state.view === 'portfolio' && TP.loadPortfolio) await TP.loadPortfolio();
+      } catch (err) { toast(err.message, 'err'); }
+    });
   }
 
   // ================================================================ connections
@@ -1054,6 +1306,15 @@
     if (reportBtn) reportBtn.addEventListener('click', loadReportPreview);
     const labBtn = $('#lab-run-btn');
     if (labBtn) labBtn.addEventListener('click', runLab);
+    const labOut = $('#lab-out');
+    if (labOut) labOut.addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-lab-promote]');
+      if (btn) promoteLabModel(btn, btn.dataset.labPromote);
+    });
+    const labFee = $('#lab-fee');
+    if (labFee) labFee.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); runLab(); } });
+    const labSlip = $('#lab-slip');
+    if (labSlip) labSlip.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); runLab(); } });
     const labAsset = $('#lab-asset');
     if (labAsset) labAsset.addEventListener('change', syncLabFields);
     const labSymbol = $('#lab-symbol');
@@ -1089,6 +1350,15 @@
       const btn = event.target.closest('[data-live-prefill]');
       if (btn) prefillLiveTicket(btn.dataset.livePrefill);
     });
+    const liveOpts = $('#live-option-contracts');
+    if (liveOpts) liveOpts.addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-live-option-prefill]');
+      if (btn) prefillOptionTicket(btn.dataset.liveOptionPrefill);
+    });
+    const lvSync = $('#lv-sync-btn');
+    if (lvSync) lvSync.addEventListener('click', () => syncLiveNow(lvSync));
+    const pfSync = $('#pf-live-sync-btn');
+    if (pfSync) pfSync.addEventListener('click', () => syncLiveNow(pfSync));
     const topUnlock = $('#live-unlock-btn');
     if (topUnlock) topUnlock.addEventListener('click', openLive);
     const connUnlock = $('#conn-unlock-btn');
@@ -1179,15 +1449,51 @@
       }, 180);
     });
 
-    setInterval(() => {
-      if (document.hidden || state.view !== 'overview') return;
-      if (state.token === undefined) return;
-      TP.refreshOverview().catch(() => {});
-    }, 30000);
-    setInterval(() => {
-      if (document.hidden || state.view !== 'portfolio') return;
-      TP.loadPortfolio().catch(() => {});
-    }, 20000);
+    // Adaptive refresh: visible views refresh on their own cadence, hidden tabs only tick the clock.
+    // Repeated failures back off; live armed sessions refresh faster; quote refresh stays silent.
+    const baseDelays = { overview: 30000, portfolio: 30000, live: 30000, markets: 45000 };
+    const lastRefreshAt = {};
+    let refreshFailures = 0;
+    let refreshTimer = null;
+    async function refreshVisibleView() {
+      if (document.hidden) return;
+      const view = state.view;
+      if (!Object.prototype.hasOwnProperty.call(baseDelays, view)) return;
+      try {
+        if (view === 'overview') await TP.refreshOverview();
+        else if (view === 'portfolio') await TP.loadPortfolio();
+        else if (view === 'live') {
+          if (!state.live.loading) await loadLive(false);
+        } else if (view === 'markets' && TP.refreshMarketsQuotes) await TP.refreshMarketsQuotes();
+        lastRefreshAt[view] = Date.now();
+        refreshFailures = 0;
+      } catch (err) {
+        refreshFailures = Math.min(refreshFailures + 1, 3);
+      }
+    }
+    function scheduleRefresh() {
+      clearTimeout(refreshTimer);
+      const view = state.view;
+      let base = baseDelays[view] || 0;
+      if (!base || document.hidden) {
+        refreshTimer = setTimeout(scheduleRefresh, document.hidden ? 15000 : 5000);
+        return;
+      }
+      const live = state.live.overview && (state.live.overview.session || state.live.overview.live);
+      if (view === 'live' && live && live.armed) base = 15000;
+      const delay = Math.min(base * (refreshFailures > 0 ? Math.pow(2, refreshFailures) : 1), 240000);
+      const last = lastRefreshAt[view] || 0;
+      const wait = Math.max(3000, delay - (Date.now() - last));
+      refreshTimer = setTimeout(async () => {
+        await refreshVisibleView();
+        scheduleRefresh();
+      }, wait);
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refreshVisibleView().catch(() => {});
+      scheduleRefresh();
+    });
+    scheduleRefresh();
     setInterval(updateLiveCountdown, 1000);
 
     const initial = String(window.location.hash || '').replace('#', '');

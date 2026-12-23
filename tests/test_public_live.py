@@ -277,7 +277,7 @@ def test_public_live_arm_and_order_need_explicit_real_money_confirmation(db):
     assert "exceeds the live max order limit" in str(excinfo.value)
 
     option = live.submit_live_order(db, state, gateway, {
-        "symbol": "aapl270115c00005000", "asset_class": "option", "side": "sell", "quantity": 1,
+        "symbol": "aapl270115c00005000", "asset_class": "option", "side": "buy", "quantity": 1,
         "limit_price": 2.5, "open_close": "open", "confirm_real_money": True,
     })
     assert option["real_money"] is True and option["broker"] == "public"

@@ -92,6 +92,9 @@ class Settings:
     ticket_cooldown_minutes: float = 60.0
     ticket_max_losing_closes_per_day: int = 3
     ticket_daily_loss_pct: float = 0.02
+    # Read-only live reconciliation loop. Stale data is flagged after this many seconds.
+    live_sync_interval_seconds: float = 60.0
+    live_sync_stale_seconds: float = 180.0
 
     @property
     def db_path(self) -> Path:
@@ -134,4 +137,10 @@ class Settings:
                 "DESK_TICKET_MAX_LOSING_CLOSES_PER_DAY", float(base.ticket_max_losing_closes_per_day), low=0.0, high=100.0,
             )),
             ticket_daily_loss_pct=daily_loss_pct,
+            live_sync_interval_seconds=_env_float(
+                "DESK_LIVE_SYNC_INTERVAL_SECONDS", base.live_sync_interval_seconds, low=10.0, high=3600.0,
+            ),
+            live_sync_stale_seconds=_env_float(
+                "DESK_LIVE_SYNC_STALE_SECONDS", base.live_sync_stale_seconds, low=30.0, high=14400.0,
+            ),
         )

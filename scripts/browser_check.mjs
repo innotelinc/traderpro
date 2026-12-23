@@ -785,14 +785,60 @@ async function runChecks(cdp, sessionId, baseUrl, token) {
     (v) => v && v.view === 'research' && v.hasBtn && v.pulse.length > 0,
     20000,
   );
-  await evaluate(`(() => { document.querySelector('#lab-run-btn').click(); return true; })()`);
-  await waitFor(
-    'research lab results render',
-    `(() => { const out = document.querySelector('#lab-out'); const meta = document.querySelector('#lab-meta'); return { text: out ? out.innerText : '', meta: meta ? meta.innerText : '' }; })()`,
-    (v) => v && /Prediction model zoo/i.test(v.text) && /Q-learning/i.test(v.text) && /boosted_stumps/.test(v.text) && /holdout/i.test(v.meta),
+  await evaluate(`(() => {
+    const tf = document.querySelector('#lab-timeframe');
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+    setter.call(tf, '1h');
+    tf.dispatchEvent(new Event('change', { bubbles: true }));
+    document.querySelector('#lab-run-btn').click();
+    return true;
+  })()`);
+  const lab = await waitFor(
+    'research lab walk-forward results render',
+    `(() => {
+      const out = document.querySelector('#lab-out');
+      const meta = document.querySelector('#lab-meta');
+      const fee = document.querySelector('#lab-fee');
+      const slip = document.querySelector('#lab-slip');
+      const promote = document.querySelector('#lab-out [data-lab-promote]');
+      return {
+        text: out ? out.innerText : '',
+        meta: meta ? meta.innerText : '',
+        fee: fee ? fee.value : '', slip: slip ? slip.value : '',
+        promoteModel: promote ? promote.dataset.labPromote : '',
+        gates: document.querySelectorAll('#lab-out .gate-details').length,
+        blocked: document.querySelectorAll('#lab-out .badge-error').length,
+      };
+    })()`,
+    (v) => v && /Prediction model zoo/i.test(v.text) && /Q-learning/i.test(v.text) && /boosted_stumps/.test(v.text) && /Width.*holdout|holdout rows/i.test(v.meta) &&
+      /fees 10(?:\.0)? bps \+ slippage 5(?:\.0)? bps/i.test(v.meta) && /walk-forward 4 fold/i.test(v.meta) &&
+      /Walk-forward folds/i.test(v.text) && /gates/i.test(v.text) && v.promoteModel && v.gates >= 4 && v.blocked >= 1 &&
+      v.fee === '10' && v.slip === '5',
     30000,
   );
-  console.log('PASS research lab runs Q-learning and model zoo in UI');
+  assert(lab.promoteModel.length > 0, 'no promotable model button in the research lab');
+  await evaluate(`(() => { document.querySelector('#lab-out [data-lab-promote]').click(); return true; })()`);
+  const promoted = await waitFor(
+    'research lab promotion to paper',
+    `(async () => {
+      const out = document.querySelector('#lab-out');
+      const box = out ? out.querySelector('.preview-box.ok') : null;
+      const rules = await TP.api('/api/terminal/automation');
+      const rule = (rules.rules || []).find((r) => r.kind === 'paper_cycle' && (r.conditions || {}).promoted_from === 'research_lab');
+      return {
+        text: box ? box.innerText : '',
+        toast: (document.querySelector('#toast') || {}).innerText || '',
+        rule: rule || null,
+      };
+    })()`,
+    (v) => v && /Promoted to paper/i.test(v.text) && /PAPER ONLY/i.test(v.text) && v.rule &&
+      v.rule.conditions.source_strategy_id && v.rule.conditions.paper_max_order_notional === 250 &&
+      v.rule.conditions.paper_max_orders_per_run === 1 && v.rule.conditions.paper_max_orders_per_day === 2 &&
+      v.rule.conditions.live_orders === false && v.rule.enabled === true,
+    30000,
+  );
+  assert(/no live orders/i.test(promoted.text), `promotion result missing paper-only caps: ${promoted.text}`);
+  console.log(`PASS research lab shows walk-forward fees/slippage/gates and promotes ${lab.promoteModel} to a capped paper rule`);
 
   await evaluate(`(() => { document.querySelector('.nav-item[data-view="portfolio"]').click(); return true; })()`);
   await waitFor(
@@ -835,6 +881,36 @@ async function runChecks(cdp, sessionId, baseUrl, token) {
   assert(/Protections OFF \(server setting\)/i.test(protViews.offText), `protections disabled chip missing: ${protViews.offText}`);
   assert(/15-min cooldown/i.test(protViews.tunedText) && /4 losing closes/i.test(protViews.tunedText) && /3% day/i.test(protViews.tunedText), `tuned protections chip missing: ${protViews.tunedText}`);
   console.log('PASS ticket order journal, protections (on, off, tuned), CSV export, and order sync UI');
+
+  const portfolioRecon = await waitFor(
+    'Portfolio live reconciliation card',
+    `(() => {
+      const card = document.querySelector('#pf-live-recon-card');
+      const box = document.querySelector('#pf-live-recon');
+      const recon = (TP.state.portfolio || {}).live_reconciliation || {};
+      return {
+        view: TP.state.view,
+        badge: (document.querySelector('#pf-live-recon-badge') || {}).innerText || '',
+        text: box ? box.innerText : '',
+        readOnly: recon.read_only,
+        openOrders: recon.open_orders_count,
+        warnings: (recon.warnings || []).length,
+        cardText: card ? card.innerText : '',
+      };
+    })()`,
+    (v) => v && v.view === 'portfolio' && /SYNCED|READ-ONLY/i.test(v.badge) && /Credential health/i.test(v.text) && /AAPL/i.test(v.text) && /MSFT/i.test(v.text) &&
+      /not in the terminal audit trail/i.test(v.text) && /Open orders/i.test(v.cardText) && /Fills/i.test(v.cardText) && v.readOnly === true,
+    25000,
+  );
+  assert(portfolioRecon.readOnly === true && Number(portfolioRecon.openOrders) >= 1 && Number(portfolioRecon.warnings) >= 1, `portfolio reconciliation missing data: ${JSON.stringify(portfolioRecon)}`);
+  await evaluate(`(() => { const t = document.querySelector('#toast'); if (t) t.textContent = ''; document.querySelector('#pf-live-sync-btn').click(); return true; })()`);
+  await waitFor(
+    'Portfolio read-only reconciliation sync',
+    `(() => (document.querySelector('#toast') || {}).innerText || '')()`,
+    (v) => /Read-only reconciliation synced/i.test(v) && !/failed/i.test(v),
+    25000,
+  );
+  console.log('PASS Portfolio shows read-only live reconciliation with open order, fill, credential health, and drift warnings');
 
   // ---------------------------------------------------------------- 6. SPCX quote, search, and broad scans
   await evaluate(`(async () => {
@@ -915,6 +991,13 @@ async function runChecks(cdp, sessionId, baseUrl, token) {
       const checks = document.querySelector('#live-analysis-checks');
       const opps = document.querySelector('#live-analysis-opps');
       const spcxRow = Array.from(document.querySelectorAll('#live-analysis-opps tbody tr')).find((tr) => /SPCX/.test(tr.innerText));
+      const reconCard = document.querySelector('#live-recon-card');
+      const openOrders = document.querySelector('#live-open-orders');
+      const fills = document.querySelector('#live-fills');
+      const warnings = document.querySelector('#live-recon-warnings');
+      const optRows = Array.from(document.querySelectorAll('#live-option-contracts tbody tr'));
+      const fitBtn = document.querySelector('#live-option-contracts [data-live-option-prefill][data-live-option-contract$="270115C00105000"]');
+      const fitRow = fitBtn ? fitBtn.closest('tr') : null;
       return {
         view: TP.state.view,
         hasAcct: !!o.account,
@@ -926,17 +1009,61 @@ async function runChecks(cdp, sessionId, baseUrl, token) {
         submitDisabled: (document.querySelector('#lv-submit-btn') || {}).disabled,
         notes: (document.querySelector('#live-analysis-notes') || {}).innerText || '',
         badge: (document.querySelector('#live-analysis-badge') || {}).innerText || '',
+        reconBadge: (document.querySelector('#live-recon-badge') || {}).innerText || '',
+        reconText: reconCard ? reconCard.innerText : '',
+        reconSummary: (document.querySelector('#live-recon-summary') || {}).innerText || '',
+        openOrders: openOrders ? openOrders.innerText : '',
+        fills: fills ? fills.innerText : '',
+        warnings: warnings ? warnings.innerText : '',
+        optRows: optRows.length,
+        optText: (document.querySelector('#live-option-contracts') || {}).innerText || '',
+        fitContract: fitBtn ? fitBtn.dataset.liveOptionContract : '',
+        optNote: (document.querySelector('#live-option-note') || {}).innerText || '',
       };
     })()`,
-    (v) => v && v.view === 'live' && v.hasAcct && /\$20\.00/.test(v.kpis) && /LEVEL_3/.test(v.kpis) && /Buying power/i.test(v.checks) && /Order ceiling/i.test(v.checks) && /Options permission/i.test(v.checks) && v.rows > 0 && v.spcx,
-    25000,
+    (v) => v && v.view === 'live' && v.hasAcct && /\$20\.00/.test(v.kpis) && /LEVEL_3/.test(v.kpis) && /Buying power/i.test(v.checks) && /Order ceiling/i.test(v.checks) && /Options permission/i.test(v.checks) && v.rows > 0 && v.spcx &&
+      /SYNCED|READ-ONLY/i.test(v.reconBadge) && /Credential health/i.test(v.reconSummary) && /AAPL/i.test(v.openOrders) && /MSFT/i.test(v.fills) &&
+      /not in the terminal audit trail/i.test(v.warnings) && /Read-only/i.test(v.reconText) && v.optRows > 0 && /Breakeven/i.test(v.optText) &&
+      /Max loss/i.test(v.optText) && /Expiry/i.test(v.optText) && /FITS/i.test(v.optText) && v.fitContract && /defined-risk cap/i.test(v.optNote),
+    30000,
   );
   assert(/LEVEL_3/.test(liveView.kpis) && /\$20\.00/.test(liveView.kpis), 'live KPIs missing $20.00 or LEVEL_3');
   assert(/TOO BIG/i.test(liveView.spcx), `SPCX should be TOO BIG for a $20 account: ${liveView.spcx}`);
   assert(/Order ceiling/i.test(liveView.checks) && /Automation/i.test(liveView.checks), 'live analysis checks missing');
   assert(/0\.20/.test(liveView.notes), 'live analysis option premium note missing');
   assert(liveView.submitDisabled === true, 'live order submit must stay disabled before arming');
-  console.log(`PASS Live view shows $20.00 / LEVEL_3 account analysis with SPCX flagged TOO BIG (${liveView.rows} rows)`);
+  assert(liveView.fitContract.endsWith('270115C00105000'), `unexpected fitting option contract: ${liveView.fitContract}`);
+  assert(/0\.15/.test(liveView.optText) && /\$15\.00/.test(liveView.optText), 'option table missing cheap call premium details');
+  console.log(`PASS Live view shows $20.00 / LEVEL_3 analysis, read-only reconciliation (open order, fill, drift), and ${liveView.optRows} option affordability rows`);
+
+  await evaluate(`(() => { document.querySelector('#live-option-contracts [data-live-option-prefill][data-live-option-contract$="270115C00105000"]').click(); return true; })()`);
+  const optionPrefill = await evaluate(`(() => ({
+    symbol: (document.querySelector('#lv-symbol') || {}).value,
+    limit: (document.querySelector('#lv-limit') || {}).value,
+    asset: (document.querySelector('#lv-asset') || {}).value,
+    side: (document.querySelector('#lv-side') || {}).value,
+    openClose: (document.querySelector('#lv-open-close') || {}).value,
+    qty: (document.querySelector('#lv-qty') || {}).value,
+  }))()`);
+  assert(optionPrefill.asset === 'option' && optionPrefill.symbol.endsWith('270115C00105000') && optionPrefill.side === 'buy' &&
+    optionPrefill.openClose === 'open' && Number(optionPrefill.qty) >= 1 && Math.abs(Number(optionPrefill.limit) - 0.15) < 0.001,
+    `live option prefill failed: ${JSON.stringify(optionPrefill)}`);
+  console.log(`PASS Live option affordability row prefills a defined-risk buy-to-open ticket (${optionPrefill.symbol} @ ${optionPrefill.limit})`);
+
+  await evaluate(`(() => { const t = document.querySelector('#toast'); if (t) t.textContent = ''; document.querySelector('#lv-sync-btn').click(); return true; })()`);
+  const liveSynced = await waitFor(
+    'Live read-only reconciliation sync',
+    `(() => ({
+      toast: (document.querySelector('#toast') || {}).innerText || '',
+      recon: !!(TP.state.live.overview && TP.state.live.overview.reconciliation),
+      lastSuccess: ((TP.state.live.overview || {}).reconciliation || {}).last_success_at || '',
+      readOnly: ((TP.state.live.overview || {}).reconciliation || {}).read_only,
+    }))()`,
+    (v) => v && /Read-only reconciliation synced/i.test(v.toast) && v.recon && v.readOnly === true && v.lastSuccess,
+    25000,
+  );
+  assert(liveSynced.readOnly === true, 'live reconciliation is not read-only');
+  console.log('PASS Live Sync now refreshes the read-only reconciliation without live orders');
 
   await evaluate(`(() => {
     const row = Array.from(document.querySelectorAll('#live-analysis-opps tbody tr')).find((tr) => /SPCX/.test(tr.innerText));
@@ -1011,11 +1138,44 @@ async function runChecks(cdp, sessionId, baseUrl, token) {
         text: view ? view.innerText : '',
       };
     })()`,
-    (v) => v && v.view === 'automation' && v.vals.includes('SPCX') && v.vals.includes('AMD') && /broad default universe/i.test(v.text),
+    (v) => v && v.view === 'automation' && v.vals.includes('SPCX') && v.vals.includes('AMD') && /broad default universe/i.test(v.text) && /Promoted strategy/i.test(v.text) && /paper only, no live orders/i.test(v.text),
     20000,
   );
   assert(autoHints.vals.includes('SPCX'), 'Automation symbols datalist missing watchlist SPCX');
-  console.log('PASS Automation form lists broad option/stock symbols including watchlist SPCX');
+  console.log('PASS Automation form lists broad symbols and the promoted capped paper-only rule');
+
+  // ---------------------------------------------------------------- 9. Mobile layout
+  await setViewport(400);
+  for (const view of ['live', 'portfolio', 'research']) {
+    await evaluate(`(() => { document.querySelector('.nav-item[data-view="${view}"]').click(); return true; })()`);
+    await waitFor(
+      `${view} view at 400px`,
+      `(() => {
+        const sec = document.querySelector('#view-${view}');
+        const width = window.innerWidth;
+        return {
+          view: TP.state.view,
+          visible: !!(sec && !sec.hidden),
+          overflow: document.documentElement.scrollWidth - width,
+          width,
+        };
+      })()`,
+      (v) => v && v.view === view && v.visible === true,
+      15000,
+    );
+    await sleep(500);
+    const mobile = await evaluate(`(() => ({
+      view: TP.state.view,
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+      liveReconInside: (() => { const el = document.querySelector('#live-recon-card'); if (!el) return true; const r = el.getBoundingClientRect(); return r.left >= -1 && r.right <= window.innerWidth + 1; })(),
+      pfReconInside: (() => { const el = document.querySelector('#pf-live-recon-card'); if (!el) return true; const r = el.getBoundingClientRect(); return r.left >= -1 && r.right <= window.innerWidth + 1; })(),
+      labToolbarWrap: (() => { const el = document.querySelector('.lab-toolbar'); if (!el) return true; const r = el.getBoundingClientRect(); return r.left >= -1 && r.right <= window.innerWidth + 1; })(),
+    }))()`);
+    assert(mobile.overflow <= 1, `${view} view overflows horizontally by ${mobile.overflow}px at 400px`);
+    assert(mobile.liveReconInside && mobile.pfReconInside && mobile.labToolbarWrap, `${view} view card escaped the 400px viewport: ${JSON.stringify(mobile)}`);
+    console.log(`PASS ${view} view mobile layout at 400px (no page overflow; cards contained)`);
+  }
+  await setViewport(1440);
 
   assert(exceptions.length === 0, `uncaught browser exceptions: ${exceptions.slice(0, 3).join(' | ')}`);
   console.log('PASS no uncaught browser exceptions');

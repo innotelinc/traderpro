@@ -83,7 +83,18 @@ class CheckLiveGateway:
             "trade_permissions": "BUY_AND_SELL",
             "positions": [],
             "positions_value": 0.0,
-            "open_orders": 0,
+            "open_orders": 1,
+            "open_order_rows": [{
+                "order_id": "browser-check-open-1", "client_order_id": "browser-check-client-1",
+                "symbol": "AAPL", "asset_class": "stock", "side": "buy", "order_type": "limit",
+                "status": "new", "quantity": 1.0, "limit_price": 190.0,
+                "created_at": "2026-12-23T12:00:00Z",
+            }],
+            "fills": [{
+                "fill_id": "browser-check-fill-1", "order_id": "browser-check-order-2",
+                "symbol": "MSFT", "asset_class": "stock", "side": "buy", "quantity": 1.0,
+                "price": 400.0, "status": "filled", "ts": "2026-12-23T11:00:05Z",
+            }],
         }
 
     def test_connection(self) -> dict:

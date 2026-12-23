@@ -59,6 +59,12 @@
       extra = 'Alert when ATM IV >= ' + (iv !== undefined && iv !== null ? (Number(iv) * 100).toFixed(0) + '%' : '—');
     } else if (r.kind === 'paper_cycle') {
       extra = 'Runs the validated-strategy paper cycle with independent risk checks.';
+      if (cond.source_strategy_id) {
+        extra += ' Promoted strategy ' + String(cond.source_strategy_id) + ' · capped: max $' +
+          (cond.paper_max_order_notional !== undefined ? cond.paper_max_order_notional : 250) +
+          '/order, ' + (cond.paper_max_orders_per_run !== undefined ? cond.paper_max_orders_per_run : 1) +
+          '/run, ' + (cond.paper_max_orders_per_day !== undefined ? cond.paper_max_orders_per_day : 2) + '/day · paper only, no live orders.';
+      }
     } else if (r.kind === 'daily_report') {
       extra = 'Rebuilds the Markdown daily report from stored data.';
     }

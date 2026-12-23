@@ -22,6 +22,20 @@
     const pf = state.portfolio || {};
     const paper = pf.paper || {};
     const tk = pf.ticket || {};
+    const recon = pf.live_reconciliation || {};
+    const blocks = TP.reconBlocks || {};
+    if (blocks.setBadge) blocks.setBadge($('#pf-live-recon-badge'), recon);
+    const reconEl = $('#pf-live-recon');
+    if (reconEl) {
+      if (!pf.live_reconciliation) {
+        reconEl.innerHTML = '<div class="empty">No live reconciliation state yet.</div>';
+      } else {
+        reconEl.innerHTML = (blocks.summaryHtml ? blocks.summaryHtml(recon) : '') +
+          (blocks.warningsHtml ? blocks.warningsHtml(recon) : '') +
+          '<div class="grid-2" style="margin-top:0.5rem"><div><h3 class="subhead">Open orders</h3><div class="table-wrap">' + (blocks.ordersHtml ? blocks.ordersHtml(recon) : '') + '</div></div>' +
+          '<div><h3 class="subhead">Fills</h3><div class="table-wrap">' + (blocks.fillsHtml ? blocks.fillsHtml(recon) : '') + '</div></div></div>';
+      }
+    }
 
     const topEl = $('#pf-topline');
     if (topEl) {

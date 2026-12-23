@@ -34,7 +34,19 @@ What it does:
   calculator, and a watchlist correlation monitor (trailing daily returns for up to 6
   symbols, annualized volatility, and high-overlap warnings).
 - **Research**: holdout validations, strategy registry, experiments, global news pulse, and the
-  latest Markdown report preview.
+  latest Markdown report preview. The **Research Lab** runs causal 70/30 holdout tests plus
+  expanding walk-forward folds with explicit fee and slippage bps on every position change.
+  Every model shows holdout/walk-forward gates; only models that pass all gates can be promoted
+  to a paper-only `research_lab` strategy, a passing validation, and a capped `paper_cycle`
+  automation rule bound to that strategy (`source_strategy_id`) with per-run, per-order, and
+  per-day paper caps enforced by the paper trader. Stock/ETF promotions are stored as paper
+  strategies with a clearly paused rule because the paper cycle currently trades OKX crypto.
+  Promotion re-runs the lab on the server and never sends live orders.
+- **Live reconciliation (read-only)**: a background loop syncs Public.com positions, open
+  orders, fills, cash, and credential health into the Live and Portfolio panels, with stale-data
+  and drift warnings (unmanaged broker orders/fills, missing recent terminal orders, or
+  position/cash changes without fills). The guarded ticket and reconciliation never share write
+  access; Sync now is read-only.
 - **Feature map**: adaptations inspired by 14 named open-source projects (see Connections).
 
 **Safety:** public market data only. Paper trading is the default. The live gateway defaults
@@ -68,11 +80,16 @@ Other useful commands: `uv run desk daily`, `uv run desk status`, `uv run desk p
 lives in `data/desk.duckdb`.
 
 Before deploy, run the offline UI browser check: `node scripts/browser_check.mjs`. It starts a
-temporary local server with fake providers, drives headless Chrome, and checks the Options
-expiry picker, the Automation new-rule form layout (including paper-order fields at 1440 px and
-400 px), the admin token reject/accept/write flow, any-ticker search and arbitrary option
-underlying, OCC option routing, ticket topline updates, close position, and cancel open order.
-It needs Node 22+ and Chrome or Edge.
+temporary local server with fake providers and drives headless Chrome through the Options expiry
+picker, Automation form layout at 1440 px and 400 px, admin token flow, ticker/OCC search, ticket
+topline/close/cancel, walk-forward lab with fee/slippage gates and paper promotion, Live/Portfolio
+read-only reconciliation with drift warnings, option affordability prefill, and mobile layout at
+400 px. It needs Node 22+ and Chrome or Edge. For a running deployment or local server, run the
+read-only smoke gate: `python scripts/deploy_smoke.py --base-url https://trader.innotel.tech`.
+It sends GET requests only and checks health, status, terminal summary, portfolio, read-only live
+overview/reconciliation, research promotions, and the new static UI markers. GitHub Actions
+(`.github/workflows/ci.yml`) runs tests, JS syntax checks, the browser check, and a local deploy
+smoke on every push/PR; a manual dispatch can run the same smoke against the deployed URL.
 
 Without `uv` on Windows: `.venv/Scripts/python.exe -m crypto_desk <command>`; on macOS/Linux:
 `.venv/bin/python -m crypto_desk <command>`.
@@ -128,8 +145,11 @@ and recent feed errors instead of hiding them.
   a fresh quote and reject orders whose all-in debit would pass the cap.
 - **Live limit ticket** (Connections): enabled only when unlocked by env gates and armed with the
   phrase. Real-money orders require a confirmation dialog. Server-side checks reject orders above
-  the notional cap before anything is sent. Every armed attempt is recorded in `execution_audit`;
-  keys are never returned to the browser.
+  the notional cap, daily notional/order limits, per-symbol cooldown, and defined-risk option
+  caps (short single-leg opens blocked, whole contracts only, expired OCC rejected, long option
+  max loss capped). Live account analysis shows single-leg option premium per share/contract,
+  breakeven, max loss, expiry/DTE, contracts affordable, and a guarded-ticket prefill for OCC
+  symbols. Every armed attempt is recorded in `execution_audit`; keys are never returned.
 
 ## Environment variables
 
@@ -150,6 +170,13 @@ and recent feed errors instead of hiding them.
 | `ALPACA_ENV` | `paper` | `paper` (Alpaca paper endpoint) or `live` (real money). |
 | `DESK_LIVE_TRADING` | unset | Must equal `I_UNDERSTAND_REAL_ORDERS` to unlock live order submission. |
 | `DESK_LIVE_MAX_NOTIONAL` | `5000` | Server-side USD notional cap for one live order (options use a 100x multiplier; clamped to 10 through 10,000,000). |
+| `DESK_LIVE_DAILY_MAX_NOTIONAL` | `5000` | Server-side USD notional cap across submitted live orders per UTC day (clamped to 10 through 10,000,000). |
+| `DESK_LIVE_MAX_ORDERS_PER_DAY` | `10` | Maximum submitted/unknown live orders per UTC day in the same execution mode (1 through 1000). |
+| `DESK_LIVE_SYMBOL_COOLDOWN_SECONDS` | `120` | Per-symbol cooldown after a submitted/unknown live order (0 through 86,400; 0 disables). |
+| `DESK_LIVE_OPTIONS_MAX_LOSS` | `500` | Defined-risk max loss cap in USD for long single-leg option orders (clamped 1 through 1,000,000); also caps the option budget in live account analysis. |
+| `DESK_LIVE_OPTIONS_MAX_CONTRACTS` | `10` | Maximum contracts per single-leg option order (1 through 1000). |
+| `DESK_LIVE_SYNC_INTERVAL_SECONDS` | `60` | Read-only Public.com reconciliation sync interval in seconds (10 through 3600). |
+| `DESK_LIVE_SYNC_STALE_SECONDS` | `180` | Age after which a live reconciliation snapshot is marked stale and warns in Live/Portfolio (30 through 14400). |
 | `DESK_TICKET_PROTECTIONS` | `1` (on) | Set `0`, `off`, or `false` to disable all sim-ticket protections (cooldown, losing-close lock, daily loss lock). |
 | `DESK_TICKET_COOLDOWN_MINUTES` | `60` | Per-symbol buy cooldown after a losing sell fill in the sim ticket; `0` disables it (0 to 1440). |
 | `DESK_TICKET_MAX_LOSING_CLOSES_PER_DAY` | `3` | Losing-close lock on new sim-ticket buys until the next UTC day; `0` disables it (0 to 100). |
@@ -173,7 +200,7 @@ and recent feed errors instead of hiding them.
 | `desk report daily` | Write the Markdown report from DuckDB. |
 | `desk daily [--include-ml]` | Full daily pipeline and report. |
 | `desk schedule --at 06:00 [--include-ml]` | Daily pipeline scheduler. |
-| `desk serve [--port 8000] [--paper-interval 300] [--schedule-at 06:00] [--include-ml] [--no-automation]` | TraderPro Terminal (`/`), classic desk (`/classic`), JSON API (`/api/terminal/*`, `/api/status`), continuous paper loop, and automation loop (disable with `--no-automation`). |
+| `desk serve [--port 8000] [--paper-interval 300] [--schedule-at 06:00] [--include-ml] [--no-automation]` | TraderPro Terminal (`/`), classic desk (`/classic`), JSON API (`/api/terminal/*`, `/api/status`), continuous paper loop, automation loop (disable with `--no-automation`), and the read-only live reconciliation loop. |
 
 ## Optional machine-learning signals
 
@@ -221,7 +248,9 @@ NPM, and DNS steps and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for internal
 
 - Data defaults to public OKX spot/funding; other venues can be blocked or have gaps.
 - Strategies are long-only spot and costs are simulated (15 bps fee, 5 bps slippage, capped
-  square-root impact). The ticket uses stock costs (0 bps fee, 2 bps slippage, 5 bps impact
+  square-root impact). The Research Lab defaults to 10 bps fee plus 5 bps slippage per position
+  change and accepts explicit fee/slippage bps; results are research evidence, not a promise of
+  future performance. The ticket uses stock costs (0 bps fee, 2 bps slippage, 5 bps impact
   coefficient, 30 bps cap) for stocks/ETFs.
 - Sniper grades and options analytics are descriptive research output, not predictions or
   investment advice. No profitability is promised or implied.

@@ -46,21 +46,27 @@
     await loadQuotes(pick);
   }
 
-  async function loadQuotes(pick) {
+  async function loadQuotes(pick, opts) {
     const m = state.markets;
+    const silent = !!(opts && opts.silent);
     const body = $('#quotes-body');
-    if (body) body.innerHTML = '<tr><td colspan="5"><div class="empty">Loading quotes…</div></td></tr>';
+    if (body && !silent) body.innerHTML = '<tr><td colspan="5"><div class="empty">Loading quotes…</div></td></tr>';
     try {
       const res = await api('/api/terminal/quotes?asset_class=' + encodeURIComponent(m.scope));
       m.quotes = res.quotes || [];
       m.errors = res.errors || [];
       m.asOf = res.as_of;
     } catch (err) {
+      if (silent) throw err;
       m.quotes = [];
       m.errors = [{ symbol: '*', error: err.message }];
       m.asOf = null;
     }
     updateSymbolList();
+    if (silent) {
+      renderQuotes();
+      return;
+    }
     if (pick) {
       const q = m.quotes.find((x) => x.symbol === pick.symbol);
       selectChart(pick.symbol, (q && q.asset_class) || pick.asset_class, (q && q.name) || pick.name || '');
@@ -793,7 +799,11 @@
   }
 
   TP.enterMarkets = enterMarkets;
-  TP.loadQuotes = loadQuotes;
+      TP.loadQuotes = loadQuotes;
+    TP.refreshMarketsQuotes = async () => {
+      if (state.view !== 'markets') return;
+      await loadQuotes(null, { silent: true });
+    };
   TP.selectChart = selectChart;
   TP.renderQuotes = renderQuotes;
   TP.updateSymbolList = updateSymbolList;
