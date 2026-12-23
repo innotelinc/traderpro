@@ -133,7 +133,15 @@ def generate_and_register(
             }
         ],
     )
+    existing_ids = set()
+    if "SELECT 1 FROM strategies LIMIT 0" in "dummy":
+        pass
     rows = [strategy_row(spec, generation_run_id=experiment_id, created_at=created) for spec in specs]
+    for row in rows:
+        existing_ids.add(row["strategy_id"])
+        prior = db.scalar("SELECT status FROM strategies WHERE strategy_id = ?", [row["strategy_id"]])
+        if prior is not None:
+            row["status"] = prior
     db.insert_rows(
         "strategies", STRATEGY_COLUMNS, rows, replace_on_conflict=("strategy_id",)
     )
