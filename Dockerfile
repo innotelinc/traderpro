@@ -28,4 +28,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 # Paper-trading agent dashboard + continuous paper loop (public data, simulated trading only).
 # The serve command starts the dashboard and runs a paper cycle loop. Each cycle fetches a short
 # fresh window of public candles, refreshes strategy signals, and trades with the risk policy.
-CMD ["sh", "-c", "exec desk serve --run-now --include-ml --paper-interval 300"]
+CMD ["sh", "-c", "exec desk serve --include-ml --paper-interval 300 --paper-refresh-days 3"]

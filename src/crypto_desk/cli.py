@@ -20,7 +20,7 @@ from .data.market import fetch_market_snapshot, verify_candles
 from .datasets import frame_fingerprint, load_feature_frame
 from .db import Database
 from .news.service import ingest_news, recent_news
-from .notify.telegram import TelegramNotifier, format_report_notification
+from .notify.telegram import TelegramNotifier, TelegramNotifierFast, format_report_notification
 from .paper.trader import PaperTrader, ensure_account, load_positions
 from .pipeline import daily_research_pipeline, run_scheduler, run_paper_loop
 from .reports.daily import generate_daily_report
@@ -594,28 +594,13 @@ def _cmd_serve(args, settings: Settings, db: Database) -> int:
                 interval=paper_interval,
                 refresh_days=paper_refresh_days,
                 notifier=TelegramNotifierFast(db),
+                progress=lambda message: print(f"{message}", flush=True),
             )
         except Exception as exc:  # noqa: BLE001 - keep the dashboard alive if the paper loop crashes
             print(f"paper loop stopped: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
-    def _run_paper_once() -> None:
-        try:
-            run_paper_once(
-                settings,
-                db,
-                symbols=settings.symbols,
-                refresh_days=paper_refresh_days,
-                notifier=TelegramNotifierFast(db),
-            )
-        except Exception as exc:  # noqa: BLE001 - keep the dashboard alive if this single run fails
-            print(f"paper run failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-
-    if args.run_now:
-        threading.Thread(target=_run_paper_once, name="desk-paper-run", daemon=True).start()
-        print(f"Running one paper cycle now (interval={paper_interval}s, refresh={paper_refresh_days}d)", flush=True)
-    else:
-        threading.Thread(target=_paper_loop, name="desk-paper-loop", daemon=True).start()
-        print(f"Continuous paper loop started (interval={paper_interval}s, refresh={paper_refresh_days}d)", flush=True)
+    threading.Thread(target=_paper_loop, name="desk-paper-loop", daemon=True).start()
+    print(f"Continuous paper loop started (interval={paper_interval}s, refresh={paper_refresh_days}d)", flush=True)
 
     server = create_server(settings, host=host, port=port, db=db)
     print(f"Read-only dashboard: http://{host}:{port}/ (health: /healthz, status: /api/status)", flush=True)

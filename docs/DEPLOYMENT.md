@@ -25,12 +25,11 @@ Open `http://127.0.0.1:8000/`; JSON status is `/api/status`; raw latest report i
 Without Docker: `uv run desk serve --port 8000 --include-ml` (uses the local `data/` and
 `reports/`).
 
-The container starts the dashboard and runs one daily pipeline pass on first start
-(`desk serve --run-now --include-ml`), then schedules the pipeline at `DESK_SCHEDULE_AT`
-(default `06:00` UTC). This runs the Rule baseline and the optional ML candidates so both
-families are compared on the dashboard and report. Set `DESK_SCHEDULE_AT=` to an empty value
-to disable the scheduler. For a rule-only deployment, set the start command to
-`desk serve --run-now`.
+The container starts the dashboard and a continuous paper-trading loop
+(`desk serve --include-ml --paper-interval 300 --paper-refresh-days 3`). The loop runs one
+paper cycle every 300 seconds and refreshes a 3-day public candle window before each cycle.
+The daily scheduler is off by default (`DESK_SCHEDULE_AT=` is empty). Set `DESK_SCHEDULE_AT`
+to a UTC `HH:MM` value to enable the daily pipeline too.
 
 Environment variables:
 
@@ -38,7 +37,7 @@ Environment variables:
 | --- | --- | --- |
 | `DESK_DATA_DIR` | `/app/data` (container) | DuckDB directory (`desk.duckdb`). |
 | `DESK_REPORT_DIR` | `/app/reports` (container) | Markdown reports directory. |
-| `DESK_SCHEDULE_AT` | `06:00` | UTC `HH:MM` for the daily pipeline; empty disables it. |
+| `DESK_SCHEDULE_AT` | empty (off) | UTC `HH:MM` for the optional daily pipeline; empty disables it. |
 | `DESK_BIND_HOST` | `0.0.0.0` (container) | Dashboard bind host. |
 | `PORT` | `8000` | Dashboard port (Coolify can override). |
 | `DESK_EXCHANGE` | `okx` | Public market venue. |
@@ -74,7 +73,7 @@ Use a GitHub PAT or SSH key with `repo` access for pushes. Do not commit tokens.
    `DESK_SCHEDULE_AT=06:00`.
 7. Ports mapping: set `8797:8000` in Coolify. Do not also enable Coolify's own Traefik
    domain for this app; the host port is proxied by NPM.
-8. Deploy and watch logs for `Read-only dashboard` and the daily pipeline summary. Check
+8. Deploy and watch logs for `Continuous paper loop started` and `Read-only dashboard`. Check
    `http://192.168.1.85:8797/healthz` and the public URL.
 
 ## 4. Nginx Proxy Manager

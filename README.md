@@ -65,7 +65,7 @@ On PowerShell, set `$env:RUN_NETWORK_TESTS = "1"` before the live test.
 | `desk report daily` | Write the Markdown report from DuckDB. |
 | `desk daily [--include-ml]` | Full daily pipeline and report. |
 | `desk schedule --at 06:00 [--include-ml]` | Run the daily pipeline automatically at that UTC time. |
-| `desk serve [--port 8000] [--schedule-at 06:00] [--include-ml]` | Read-only HTTP dashboard (`/`, `/api/status`, `/report`, `/healthz`) and optional daily scheduler thread. |
+| `desk serve [--port 8000] [--paper-interval 300] [--schedule-at 06:00] [--include-ml]` | Read-only HTTP dashboard (`/`, `/api/status`, `/report`, `/healthz`) and continuous paper-trading loop; optional daily scheduler thread. |
 
 Global options: `desk --data-dir PATH --report-dir PATH <command>`. Environment variables:
 `DESK_DATA_DIR`, `DESK_REPORT_DIR`, `DESK_EXCHANGE` (default `okx`), `DESK_FUNDING_EXCHANGE`,
@@ -98,11 +98,11 @@ train boundary are excluded), scored on the untouched holdout, and stored in `ml
 
 ## Deployment
 
-`Dockerfile` builds a Python 3.12 image that runs `desk serve --run-now --include-ml` with
+`Dockerfile` builds a Python 3.12 image that runs `desk serve --include-ml --paper-interval 300 --paper-refresh-days 3` with
 port `8000`, health check `/healthz`, data volume `/app/data`, and report volume
-`/app/reports`. The scheduler runs the daily pipeline at `DESK_SCHEDULE_AT` (default `06:00`
-UTC). The container enables the optional ML candidates so the Rule-vs-ML comparison is
-visible on the dashboard; use `desk serve --run-now` as a custom command for rule-only runs.
+`/app/reports`. The `serve` command runs the continuous paper-trading loop every 300 seconds
+and refreshes a 3-day public candle window before each cycle. The daily scheduler is off by
+default (`DESK_SCHEDULE_AT=` is empty); set it to `HH:MM` to enable the daily pipeline too.
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the Coolify, NPM, and DNS steps.
 
 ## Telegram notifications

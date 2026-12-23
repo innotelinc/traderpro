@@ -50,9 +50,9 @@ def run_paper_loop(
     positions = set(symbols_tuple)
     included_ml = bool(getattr(settings, "include_ml", False))
     log(f"paper loop: symbols={', '.join(symbols_tuple)} refresh={refresh_days}d interval={interval}s ml={bool(included_ml)}")
-    remaining = max(1, max_runs) if max_runs else 0
+    remaining = max_runs if max_runs and max_runs > 0 else None
     try:
-        while remaining != 0:
+        while remaining is None or remaining > 0:
             if not skip_fetch:
                 try:
                     _ = fetch_market_snapshot(
@@ -77,11 +77,11 @@ def run_paper_loop(
             finally:
                 trader.close()
 
-            if not remaining:
-                break
-            remaining -= 1
-            if remaining:
-                time.sleep(max(1.0, float(interval)))
+            if remaining is not None:
+                remaining -= 1
+                if remaining <= 0:
+                    break
+            time.sleep(max(1.0, float(interval)))
     except KeyboardInterrupt:
         log("paper loop stopped by user")
 
