@@ -1,7 +1,8 @@
 """Offline check server for scripts/browser_check.mjs.
 
 Starts the real terminal server with deterministic fake providers, a temporary DuckDB file,
-and a local-only admin token. Prints one JSON line with the base URL and test token.
+a local-only admin token, and a fake unlocked live gateway for the Live view. Prints one JSON
+line with the base URL and test token.
 """
 
 from __future__ import annotations
@@ -20,8 +21,73 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from crypto_desk.config import Settings  # noqa: E402
 from crypto_desk.db import Database  # noqa: E402
+from crypto_desk.terminal import live as live_mod  # noqa: E402
 from crypto_desk.web import create_server  # noqa: E402
 from terminal_fakes import FakeProviders  # noqa: E402
+
+
+class CheckLiveGateway:
+    """Offline unlocked Public.com gateway with a $20 live account snapshot for UI checks."""
+
+    broker = "public"
+    environment = "live"
+
+    def readiness(self) -> dict:
+        return {
+            "broker": "public",
+            "broker_label": "Public.com",
+            "configured": True,
+            "environment": "live",
+            "valid_environment": True,
+            "gate_ok": True,
+            "submit_unlocked": True,
+            "real_money": True,
+            "live_ready": True,
+            "armed": False,
+            "arm_ttl_seconds": live_mod.ARM_TTL_SECONDS,
+            "arm_phrase": live_mod.LIVE_ARM_PHRASE,
+            "mode_label": "Public.com live (real money)",
+            "reasons": [],
+            "max_order_notional": 5000.0,
+            "env_vars": [
+                "PUBLIC_API_SECRET", "PUBLIC_ACCOUNT_ID (optional)", "DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS",
+            ],
+            "order_policy": (
+                "Public.com live brokerage uses real money. Limit DAY orders only (stock/ETF, single-leg OCC option, "
+                "crypto), max 5,000 USD notional per order. Arm the session and confirm every real-money order. "
+                "Automation rules cannot send live orders."
+            ),
+            "verified_with_credentials": False,
+        }
+
+    def max_order_notional(self) -> float:
+        return 5000.0
+
+    def account_snapshot(self) -> dict:
+        return {
+            "ok": True,
+            "broker": "public",
+            "broker_label": "Public.com",
+            "environment": "live",
+            "real_money": True,
+            "status": "active",
+            "currency": "USD",
+            "account_type": "BROKERAGE",
+            "buying_power": 20.0,
+            "cash": 20.0,
+            "equity": 20.0,
+            "cash_only_buying_power": 20.0,
+            "options_buying_power": 20.0,
+            "options_trading_level": "LEVEL_3",
+            "brokerage_account_type": "CASH",
+            "trade_permissions": "BUY_AND_SELL",
+            "positions": [],
+            "positions_value": 0.0,
+            "open_orders": 0,
+        }
+
+    def test_connection(self) -> dict:
+        return self.account_snapshot()
 
 
 def main() -> int:
@@ -46,6 +112,7 @@ def main() -> int:
         quiet=True,
         providers=FakeProviders(),
         admin_token=token,
+        gateway=CheckLiveGateway(),
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

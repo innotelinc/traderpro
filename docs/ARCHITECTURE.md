@@ -63,7 +63,7 @@ Module layout:
 | `src/crypto_desk/reports/` | Daily report generator. |
 | `src/crypto_desk/pipeline.py` | Daily orchestration and UTC scheduler helpers. |
 | `src/crypto_desk/web.py` | Stdlib HTTP server: TraderPro Terminal at `/`, legacy dashboard at `/classic`, `/api/status`, `/report`, `/healthz`, and `/api/terminal/*` JSON routes with token/loopback write gates. |
-| `src/crypto_desk/terminal/` | Terminal backend: `universe.py`, `indicators.py`, `providers.py`, `options.py`, `features.py`, `sniper.py`, `automation.py`, `ticket.py`, `live.py`, `api.py`, and static UI (`static/index.html`, `app.css`, JS modules). |
+| `src/crypto_desk/terminal/` | Terminal backend: `universe.py`, `indicators.py`, `providers.py`, `options.py`, `features.py`, `sniper.py`, `automation.py`, `ticket.py`, `ticket_ops.py` (protections, order journal, order sync), `live.py`, `live_analysis.py`, `allocation.py`, `research_lab.py`, `api.py`, and static UI (`static/index.html`, `app.css`, JS modules). |
 | `src/crypto_desk/cli.py` | `desk` command line interface (including `serve`). |
 
 ## 2. Component by component
@@ -354,11 +354,16 @@ Module layout:
   correlation, pairs at or above 0.80, per-symbol feed errors (blank rows, never fake values),
   and a descriptive-only note. The Risk view renders the matrix and overlap chips. No orders or
   live data are changed.
-- Sim order ticket (`terminal/ticket.py`): separate `sim-ticket` account ($100k). Market orders
+- Sim order ticket (`terminal/ticket.py`, with `terminal/ticket_ops.py` for protections, order
+  journal, and order sync): separate `sim-ticket` account ($100k). Market orders
   fill at ask (buy) or bid (sell) with configured costs (crypto: desk cost config; stocks/ETFs:
   0 bps fee, 2 bps slippage, square-root impact 5 bps coefficient capped at 30 bps). Marketable
-  limits fill at top of book capped by the limit; resting limits are recorded `open`, do not
-  auto-fill, and can be cancelled with `cancel_ticket_order` (only `open` orders).
+  limits fill at top of book capped by the limit; resting limits are recorded `open`, fill on
+  order sync when the public quote crosses the limit, and can be cancelled with
+  `cancel_ticket_order` (only `open` orders). Ticket protections (per-symbol cooldown after a
+  losing close, losing-close lock, daily loss lock) default on and can be disabled or tuned with
+  `DESK_TICKET_PROTECTIONS`, `DESK_TICKET_COOLDOWN_MINUTES`,
+  `DESK_TICKET_MAX_LOSING_CLOSES_PER_DAY`, and `DESK_TICKET_DAILY_LOSS_PCT`.
   `close_ticket_position` submits a full-quantity simulated market sell through the same preview
   and fill path. `ticket_portfolio` marks open positions at public quotes (cost-basis fallback
   when no provider or quote is available) and returns `positions_value`, `equity`, `exposure`,
@@ -390,8 +395,9 @@ Module layout:
   the confirmation dialog; the live ticket uses a second confirmation checkbox for real-money
   orders. Every armed attempt is written to `execution_audit` with the broker name, including
   validation rejections and broker failures. No endpoint returns credentials, tokens, or account
-  ids. Both adapters are tested with mocked transport only and are not verified against funded
-  accounts. Automation modules never import this module.
+  ids. The Public.com adapter is verified against the live account with read-only snapshots and
+  connection tests; the Alpaca adapter is tested with mocked transport only. Automation modules
+  never import this module.
 - Write protection (`web.py`): `/api/terminal/*` writes need `X-Desk-Token` matching
   `DESK_ADMIN_TOKEN`, or (when no token is set) a direct loopback request without forwarding
   headers. `/api/terminal/ticket/preview` is allowed without write access. Reads are rate-limited
@@ -401,8 +407,9 @@ Module layout:
   adaptations only, no third-party code copied. `innotelinc/cashflow` is adapted from the real
   repository: Public.com routing, real-money confirmation, quote-quality flags, wheel planner
   (cash-secured puts and covered calls from US option chains with OI 50+, delta, and spread
-  gates), and the two-book paper cashflow ledger. All entries have adapted features; `partial`
-  means only part of the source scope is adapted.
+  gates), and the two-book paper cashflow ledger. All entries have adapted features and none
+  claims full parity. `partial` marks the thin adaptations (TradeMaster, QuantDinger,
+  Stock-Prediction-Models, worldmonitor), each with a scope-only label and stated limits.
 - Verify: `uv run pytest tests/test_terminal.py tests/test_terminal_web.py tests/test_options_quality.py
   tests/test_public_live.py` (offline: indicators, Sniper scan persistence including the
   all-markets scope, OKX `stk` chain parsing and expiry selection, stock and Yahoo chain
@@ -483,7 +490,8 @@ Useful inspection queries (via Python or DuckDB CLI) include
 Environment variables: `DESK_DATA_DIR` (default `data`), `DESK_REPORT_DIR` (default `reports`),
 `DESK_EXCHANGE` (`okx`), `DESK_FUNDING_EXCHANGE` (`okx`), `DESK_SYMBOLS`,
 `DESK_TIMEFRAME`, `DESK_HISTORY_DAYS`, `DESK_FUNDING_DAYS`, `TELEGRAM_BOT_TOKEN`,
-`TELEGRAM_CHAT_ID`, `DESK_ADMIN_TOKEN`, `DESK_BIND_HOST`, `PORT`, `DESK_SCHEDULE_AT`,
+`TELEGRAM_CHAT_ID`, `DESK_ADMIN_TOKEN`, `DESK_TICKET_PROTECTIONS`, `DESK_TICKET_COOLDOWN_MINUTES`,
+`DESK_TICKET_MAX_LOSING_CLOSES_PER_DAY`, `DESK_TICKET_DAILY_LOSS_PCT`, `DESK_BIND_HOST`, `PORT`, `DESK_SCHEDULE_AT`,
 `PUBLIC_API_SECRET` (or `PUBLIC_COM_API_SECRET`), `PUBLIC_ACCOUNT_ID`, `PUBLIC_API_BASE_URL`,
 `ALPACA_API_KEY`, `ALPACA_API_SECRET`, `ALPACA_ENV`, `DESK_LIVE_BROKER`, `DESK_LIVE_TRADING`,
 `DESK_LIVE_MAX_NOTIONAL`. The original research and paper paths read no exchange keys. Broker

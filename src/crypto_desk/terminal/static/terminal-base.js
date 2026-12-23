@@ -31,6 +31,7 @@
     options: { loaded: false, list: [], current: null, pending: null, data: null, side: 'all', expiration: null, expirations: [], reqKey: '' },
     research: null,
     researchReport: null,
+    live: { overview: null, loading: false },
     connections: null,
     connectionsMsg: null,
     correlation: null,
@@ -38,7 +39,7 @@
   };
   TP.state = state;
   TP.loaders = {};
-  TP.viewNames = ['overview', 'sniper', 'markets', 'options', 'automation', 'portfolio', 'risk', 'research', 'connections'];
+  TP.viewNames = ['overview', 'sniper', 'live', 'markets', 'options', 'automation', 'portfolio', 'risk', 'research', 'connections'];
 
   // ---------------------------------------------------------------- DOM/format helpers
   const $ = (sel, root) => (root || document).querySelector(sel);
@@ -297,6 +298,28 @@
   }
   TP.newsHtml = newsHtml;
 
+  function pulseHtml(pulse) {
+    const p = pulse || {};
+    const total = Number(p.total || 0);
+    if (!total) return '<span class="chip chip-muted">No stored headlines yet</span>';
+    const label = String(p.label || 'neutral');
+    const cls = label === 'positive' ? 'pos' : label === 'negative' ? 'neg' : '';
+    const avg = num(p.avg_sentiment);
+    const chips = [
+      '<span class="chip chip-muted">' + fmtInt(total) + ' headlines</span>',
+      '<span class="chip chip-muted">Avg tone <strong class="' + cls + '">' + esc(avg === null ? '—' : avg.toFixed(2)) + '</strong> · ' + esc(label) + '</span>',
+      '<span class="chip chip-green">Positive ' + fmtInt(p.positive) + '</span>',
+      '<span class="chip chip-muted">Neutral ' + fmtInt(p.neutral) + '</span>',
+      '<span class="chip chip-red">Negative ' + fmtInt(p.negative) + '</span>',
+    ];
+    const sources = p.sources || [];
+    if (sources.length) {
+      chips.push('<span class="chip chip-muted">Top sources: ' + esc(sources.slice(0, 3).map((s) => (s.source || '?') + ' (' + s.count + ')').join(', ')) + '</span>');
+    }
+    return chips.join('');
+  }
+  TP.pulseHtml = pulseHtml;
+
   // ---------------------------------------------------------------- API + toast + token modal
   let toastTimer = null;
   function toast(message, kind) {
@@ -400,6 +423,16 @@
     if (!s) return;
     const live = s.live || {};
     const paper = s.paper || {};
+    const liveNav = $('#nav-live');
+    if (liveNav) {
+      const liveVisible = !!(live.submit_unlocked || live.armed || (live.configured && live.gate_ok));
+      liveNav.hidden = !liveVisible;
+      const liveTag = $('#nav-live-tag');
+      if (liveTag) {
+        liveTag.hidden = !live.armed;
+        liveTag.textContent = live.armed ? (live.real_money ? 'LIVE' : 'ARMED') : '';
+      }
+    }
     const wa = s.write_access || {};
 
     const modeBadge = $('#mode-badge');
@@ -445,6 +478,47 @@
     }
   }
   TP.applyShell = applyShell;
+
+  // Dynamic symbol lookup datalist for any US stock/ETF or crypto input.
+  const suggestTimers = new WeakMap();
+  function attachSymbolSearch(input, list, opts) {
+    if (!input || !list) return;
+    const options = opts || {};
+    let defaults = null;
+    input.addEventListener('input', () => {
+      const raw = String(input.value || '').trim();
+      if (!raw || raw.includes(',')) {
+        if (defaults !== null) list.innerHTML = defaults;
+        return;
+      }
+      if (defaults === null) defaults = list.innerHTML;
+      const timer = suggestTimers.get(input);
+      if (timer) clearTimeout(timer);
+      suggestTimers.set(input, setTimeout(async () => {
+        try {
+          const res = await api('/api/terminal/search?q=' + encodeURIComponent(raw));
+          if (String(input.value || '').trim() !== raw) return;
+          const items = (res.results || []).filter((r) => {
+            const cls = String(r.asset_class || '').toLowerCase();
+            if (cls === 'crypto') return options.allowCrypto !== false;
+            return ['stock', 'etf'].includes(cls);
+          }).slice(0, 12);
+          if (!items.length) {
+            list.innerHTML = '';
+            return;
+          }
+          list.innerHTML = items.map((r) => {
+            const cls = String(r.asset_class || '').toLowerCase();
+            let value = String(r.symbol || '');
+            if (cls === 'crypto' && options.cryptoStyle === 'dash') value = value.split('/')[0] + '-USD';
+            const kind = cls === 'etf' ? 'ETF' : cls === 'crypto' ? 'Crypto' : 'Stock';
+            return '<option value="' + esc(value) + '">' + esc((r.name || value) + ' · ' + kind + (r.exchange ? ' · ' + r.exchange : '')) + '</option>';
+          }).join('');
+        } catch (err) { /* keep existing suggestions on a failed lookup */ }
+      }, 220));
+    });
+  }
+  TP.attachSymbolSearch = attachSymbolSearch;
 
   async function reloadSummary() {
     const s = await api('/api/terminal/summary');

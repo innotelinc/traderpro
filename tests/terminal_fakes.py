@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from crypto_desk.terminal.universe import CRYPTO_INSTRUMENTS
+from crypto_desk.terminal.universe import (
+    CRYPTO_INSTRUMENTS,
+    STOCK_INSTRUMENTS,
+    STOCK_OPTION_UNDERLYINGS,
+    Instrument,
+)
 from crypto_desk.utils import utc_now_ms
 
 
@@ -64,7 +69,12 @@ class FakeProviders:
     def stock_quote(self, symbol: str) -> dict:
         sym = str(symbol or "").upper()
         cls = "etf" if sym in {"SPY", "QQQ"} else "stock"
-        return quote(sym, cls=cls)
+        data = quote(sym, cls=cls)
+        if sym == "SPCX":
+            data["name"] = "Space Exploration Technologies Corp."
+        elif sym == "AMD":
+            data["name"] = "Advanced Micro Devices"
+        return data
 
     def quote_for(self, asset_class: str, symbol: str) -> dict:
         if str(asset_class or "").lower() == "crypto":
@@ -89,12 +99,23 @@ class FakeProviders:
             "last_errors": {}, "cache_entries": 0, "as_of": utc_now_ms(),
         }
 
+    def top_stock_universe(self, limit: int = 40) -> list[Instrument]:
+        ordered = [
+            Instrument("SPCX", "stock", "Space Exploration Technologies", "SPCX", "yahoo"),
+            Instrument("AMD", "stock", "Advanced Micro Devices", "AMD", "yahoo"),
+        ]
+        for inst in STOCK_INSTRUMENTS:
+            if all(x.symbol != inst.symbol for x in ordered):
+                ordered.append(inst)
+        return ordered[: max(1, min(int(limit), 120))]
+
     def search_symbols(self, query: str, limit: int = 12) -> list[dict]:
         q = str(query or "").strip()
         if not q:
             return []
         needle = q.lower()
         known = [
+            {"symbol": "SPCX", "name": "Space Exploration Technologies Corp.", "asset_class": "stock", "exchange": "NASDAQ", "source": "fake"},
             {"symbol": "AAPL", "name": "Apple Inc.", "asset_class": "stock", "exchange": "US", "source": "fake"},
             {"symbol": "SPY", "name": "SPDR S&P 500 ETF", "asset_class": "etf", "exchange": "US", "source": "fake"},
             {"symbol": "AMD", "name": "Advanced Micro Devices", "asset_class": "stock", "exchange": "US", "source": "fake"},
@@ -106,7 +127,7 @@ class FakeProviders:
         crypto_like = "/" in raw or raw.endswith(("-USD", "USDT", "USDC")) or raw in {"BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "AVAX", "LINK"}
         if crypto_like and not any(item["asset_class"] == "crypto" for item in out):
             if norm.split("/", 1)[0] == "BTC":
-                out.insert(0, known[3])
+                out.insert(0, known[4])
         if not out and not crypto_like and all(ch.isalnum() or ch in ".-" for ch in raw) and len(raw) <= 10:
             out.append({"symbol": raw, "name": raw, "asset_class": "stock", "exchange": "US", "source": "ticker"})
         return out[: max(1, min(int(limit), 20))]
@@ -132,7 +153,13 @@ class FakeProviders:
         }
 
     def option_underlyings(self) -> list[dict]:
-        return [{"symbol": "BTC-USD", "name": "Bitcoin", "asset_class": "crypto_option", "source": "fake"}]
+        return [
+            {"symbol": "BTC-USD", "name": "Bitcoin", "asset_class": "crypto_option", "source": "fake"},
+            *[
+                {"symbol": i.symbol, "name": i.name, "asset_class": "stock_option", "source": "fake"}
+                for i in STOCK_OPTION_UNDERLYINGS
+            ],
+        ]
 
     def _option_summary(self, asset_class: str, underlying: str, expiration: str | None = None) -> dict:
         is_crypto = "crypto" in str(asset_class or "").lower() or str(underlying or "").upper().endswith("-USD")
@@ -183,6 +210,43 @@ class FakeProviders:
 
     def stock_option_summary(self, symbol: str, expiration: str | None = None) -> dict:
         return self._option_summary("stock_option", symbol, expiration)
+
+    def venues(self, symbols: list[str] | None = None) -> dict:
+        rows = []
+        for inst in CRYPTO_INSTRUMENTS:
+            rows.append({
+                "symbol": inst.symbol, "name": inst.name,
+                "okx": {"price": 100.0, "bid": 99.95, "ask": 100.05, "spread_bps": 10.0},
+                "coinbase": {"price": 99.9, "bid": 99.85, "ask": 99.95, "spread_bps": 10.0},
+                "cross_gap_bps": 10.0, "cheaper_to_buy": "coinbase", "better_to_sell": "okx", "ok": True,
+            })
+        return {
+            "rows": rows, "errors": [], "venues": ["okx", "coinbase"], "as_of": utc_now_ms(),
+            "note": "Fake cross-venue quotes for tests. Descriptive, not advice.",
+        }
+
+    def company_insight(self, symbol: str) -> dict:
+        sym = str(symbol or "").upper()
+        if sym in {"SPY", "QQQ"}:
+            return {
+                "symbol": sym, "available": False,
+                "reason": f"{sym} has no SEC EDGAR company ticker match.", "source": "fake sec",
+            }
+        return {
+            "symbol": sym, "available": True, "cik": "0000320193", "name": sym + " Corp", "sic": "3571",
+            "sic_description": "Electronic Computers", "tickers": [sym], "exchanges": ["Nasdaq"],
+            "fiscal_year_end": "0930",
+            "filings": [{
+                "form": "10-Q", "filing_date": "2026-10-31", "report_date": "2026-09-27",
+                "accession": "0000320193-26-000100", "document": "aapl-20260927.htm",
+                "url": "https://www.sec.gov/Archives/edgar/data/320193/000032019326000100/aapl-20260927.htm",
+            }],
+            "fundamentals": [{
+                "concept": "Revenues", "label": "Revenues", "unit": "USD",
+                "values": [{"end": "2026-09-27", "val": 100000000000.0, "form": "10-Q", "fy": 2026, "fp": "Q4", "filed": "2026-10-31"}],
+            }],
+            "sources": ["fake sec"], "as_of": utc_now_ms(), "note": "Fake SEC data for tests.",
+        }
 
     def underlying_bars(self, underlying: str, timeframe: str = "auto") -> tuple[str, list[dict]]:
         text = str(underlying or "").upper()

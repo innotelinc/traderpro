@@ -10,7 +10,8 @@
 
   const SYMBOL_HINTS = [
     'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'XRP/USDT', 'BNB/USDT', 'DOGE/USDT', 'ADA/USDT', 'AVAX/USDT',
-    'AAPL', 'MSFT', 'NVDA', 'TSLA', 'AMZN', 'GOOGL', 'META', 'SPY', 'QQQ', 'IWM', 'DIA',
+    'SPCX', 'AAPL', 'MSFT', 'NVDA', 'TSLA', 'AMZN', 'GOOGL', 'META', 'AMD', 'AVGO', 'PLTR', 'COIN',
+    'SPY', 'QQQ', 'IWM', 'DIA', 'VTI', 'GLD',
   ];
 
   function updateSymbolList() {
@@ -41,6 +42,7 @@
     if (pick) { m.scope = 'all'; m.chartSymbol = null; }
     m.searchResults = [];
     renderSearchResults();
+    loadVenues().catch(() => {});
     await loadQuotes(pick);
   }
 
@@ -86,6 +88,13 @@
     m.chartName = name || '';
     const tfs = timeframesFor(cls);
     if (!tfs.includes(m.timeframe)) m.timeframe = cls === 'crypto' ? '1h' : '1d';
+    const companyBtn = $('#chart-company-btn');
+    if (companyBtn) {
+      companyBtn.disabled = cls === 'crypto';
+      companyBtn.title = cls === 'crypto' ? 'SEC company insight is for US stocks and ETFs' : 'Load SEC EDGAR filings and fundamentals';
+    }
+    const insightBox = $('#company-insight');
+    if (insightBox) { insightBox.hidden = true; insightBox.innerHTML = ''; }
     renderChartTimeframes(tfs);
     renderQuotes();
     loadChart();
@@ -206,6 +215,125 @@
     if (typeof TP.prefillTicket === 'function') {
       TP.prefillTicket({ symbol: m.chartSymbol, asset_class: m.chartClass, side: 'buy' });
     }
+  }
+
+  // ---------------------------------------------------------------- cross-venue + SEC insight
+  async function loadVenues() {
+    const box = $('#venues');
+    if (box && !(state.markets.venues && (state.markets.venues.rows || []).length)) {
+      box.innerHTML = '<div class="empty">Loading cross-venue quotes…</div>';
+    }
+    try {
+      state.markets.venues = await api('/api/terminal/venues');
+    } catch (err) {
+      state.markets.venues = { rows: [], errors: [], error: err.message };
+    }
+    renderVenues();
+  }
+
+  function venueCell(side) {
+    if (!side) return '<td class="num muted">—</td>';
+    const spread = side.spread_bps === null || side.spread_bps === undefined ? '—' : fmtNum(side.spread_bps, 1) + ' bps';
+    return '<td class="num">' + esc(fmtPrice(side.bid)) + ' / ' + esc(fmtPrice(side.ask)) +
+      '<div class="fine-print">spread ' + esc(spread) + '</div></td>';
+  }
+
+  function renderVenues() {
+    const data = state.markets.venues || {};
+    const rows = data.rows || [];
+    const box = $('#venues');
+    const meta = $('#venues-meta');
+    if (box) {
+      if (!rows.length) {
+        box.innerHTML = '<div class="empty">Cross-venue quotes unavailable' + (data.error ? ': ' + esc(data.error) : '.') + '</div>';
+      } else {
+        box.innerHTML = '<table class="data-table"><thead><tr><th>Symbol</th><th>OKX bid / ask (USDT)</th><th>Coinbase bid / ask (USD)</th><th class="num">Cross gap</th><th>Cheaper buy</th><th>Better sell</th></tr></thead><tbody>' +
+          rows.map((r) => {
+            const gap = num(r.cross_gap_bps);
+            const gapTxt = gap === null ? '—' : fmtNum(gap, 1) + ' bps';
+            return '<tr><td><strong>' + esc(r.symbol) + '</strong><div class="fine-print">' + esc(r.name || '') + '</div></td>' +
+              venueCell(r.okx) + venueCell(r.coinbase) +
+              '<td class="num ' + (gap !== null && gap > 0 ? 'pos' : gap !== null && gap < 0 ? 'neg' : '') + '">' + esc(gapTxt) + '</td>' +
+              '<td>' + esc(r.cheaper_to_buy || '—') + '</td><td>' + esc(r.better_to_sell || '—') + '</td></tr>';
+          }).join('') + '</tbody></table>';
+      }
+    }
+    if (meta) {
+      const errs = data.errors || [];
+      let text = (data.note || '') + (data.as_of ? ' · fetched ' + fmtTs(data.as_of) : '');
+      if (errs.length) text += ' · ' + errs.length + ' feed issue(s): ' + errs.slice(0, 2).map((e) => (e.symbol ? e.symbol + ': ' : '') + (e.error || 'error')).join('; ');
+      meta.textContent = text;
+    }
+  }
+
+  function fmtFactVal(v, unit) {
+    const x = num(v);
+    if (x === null) return '—';
+    if (unit === 'USD/shares') return '$' + fmtNum(x, 2);
+    if (unit === 'USD') {
+      const a = Math.abs(x);
+      if (a >= 1e9) return '$' + fmtNum(x / 1e9, 2) + 'B';
+      if (a >= 1e6) return '$' + fmtNum(x / 1e6, 1) + 'M';
+      return fmtMoney(x, 0);
+    }
+    return fmtNum(x, 2) + (unit ? ' ' + unit : '');
+  }
+
+  function renderCompanyInsight(d) {
+    const box = $('#company-insight');
+    if (!box) return;
+    box.hidden = false;
+    if (!d.available) {
+      box.innerHTML = '<div class="empty">' + esc(d.reason || 'No company insight available.') + '</div>';
+      return;
+    }
+    const head = '<div class="card-head"><div><h2>' + esc(d.name || d.symbol) + ' <span class="chip chip-muted">CIK ' + esc(d.cik) + '</span></h2>' +
+      '<p class="card-sub">' + esc(d.sic_description || 'SEC registrant') +
+      (d.exchanges && d.exchanges.length ? ' · ' + esc(d.exchanges.join(', ')) : '') +
+      (d.fiscal_year_end ? ' · FY end ' + esc(d.fiscal_year_end) : '') + '</p></div></div>';
+    const funds = d.fundamentals || [];
+    const fHtml = funds.length
+      ? '<table class="data-table"><thead><tr><th>Metric</th><th class="num">Latest value</th><th>Period</th><th>Form</th><th class="num">Prior value</th></tr></thead><tbody>' +
+        funds.map((f) => {
+          const vals = f.values || [];
+          const v0 = vals[0] || {};
+          const v1 = vals[1] || {};
+          return '<tr><td><strong>' + esc(f.label || f.concept) + '</strong></td><td class="num">' + esc(fmtFactVal(v0.val, f.unit)) + '</td>' +
+            '<td>' + esc(String(v0.end || '—')) + (v0.fy || v0.fp ? ' · ' + esc([v0.fy, v0.fp].filter(Boolean).join(' ')) : '') + '</td>' +
+            '<td>' + esc(v0.form || '—') + '</td><td class="num">' + esc(fmtFactVal(v1.val, f.unit)) + '</td></tr>';
+        }).join('') + '</tbody></table>'
+      : '<div class="empty">No XBRL fundamentals extracted (filings are still listed).</div>';
+    const filings = d.filings || [];
+    const filHtml = filings.length
+      ? '<table class="data-table"><thead><tr><th>Form</th><th>Filed</th><th>Report date</th><th>Document</th></tr></thead><tbody>' +
+        filings.map((f) => {
+          const url = TP.safeUrl(f.url);
+          return '<tr><td><strong>' + esc(f.form) + '</strong></td><td>' + esc(f.filing_date || '—') + '</td><td>' + esc(f.report_date || '—') + '</td>' +
+            '<td>' + (url ? '<a class="link-btn" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(f.document || 'filings index') + '</a>' : '—') + '</td></tr>';
+        }).join('') + '</tbody></table>'
+      : '<div class="empty">No recent filings returned.</div>';
+    box.innerHTML = head +
+      '<div class="fine-print" style="margin-bottom:0.5rem">Recent SEC filings (' + filings.length + ')</div><div class="table-wrap">' + filHtml + '</div>' +
+      '<div class="fine-print" style="margin:0.7rem 0 0.5rem">Key XBRL facts (latest and prior period)</div><div class="table-wrap">' + fHtml + '</div>' +
+      '<div class="fine-print" style="margin-top:0.5rem">' + esc(d.note || '') + ' · sources: ' + esc((d.sources || []).join(', ')) + '</div>';
+  }
+
+  async function loadCompanyInsight() {
+    const m = state.markets;
+    if (!m.chartSymbol) { toast('Select an instrument first.', 'err'); return; }
+    if (m.chartClass === 'crypto') { toast('SEC company insight is available for US stocks and ETFs.', 'err'); return; }
+    const btn = $('#chart-company-btn');
+    const box = $('#company-insight');
+    await withBusy(btn, 'Loading SEC…', async () => {
+      if (box) { box.hidden = false; box.innerHTML = '<div class="empty">Loading SEC EDGAR company insight…</div>'; }
+      try {
+        const data = await api('/api/terminal/company?symbol=' + encodeURIComponent(m.chartSymbol));
+        renderCompanyInsight(data);
+      } catch (err) {
+        if (box) box.innerHTML = '<div class="empty neg">Company insight failed: ' + esc(err.message) + '</div>';
+        toast(err.message, 'err');
+      }
+    });
   }
 
   function renderSearchResults() {
@@ -581,8 +709,14 @@
     });
     const refreshBtn = $('#quotes-refresh-btn');
     if (refreshBtn) refreshBtn.addEventListener('click', () => {
-      withBusy(refreshBtn, 'Refreshing…', async () => { await loadQuotes(); });
+      withBusy(refreshBtn, 'Refreshing…', async () => { await Promise.all([loadQuotes(), loadVenues()]); });
     });
+    const venuesBtn = $('#venues-refresh-btn');
+    if (venuesBtn) venuesBtn.addEventListener('click', () => {
+      withBusy(venuesBtn, 'Refreshing…', async () => { await loadVenues(); });
+    });
+    const companyBtn = $('#chart-company-btn');
+    if (companyBtn) companyBtn.addEventListener('click', loadCompanyInsight);
     const body = $('#quotes-body');
     if (body) body.addEventListener('click', (event) => {
       const star = event.target.closest('[data-star-symbol]');
@@ -607,6 +741,7 @@
     const tradeBtn = $('#chart-trade-btn');
     if (tradeBtn) tradeBtn.addEventListener('click', ticketFromChart);
 
+    TP.attachSymbolSearch($('#options-underlying'), $('#options-underlying-list'), { cryptoStyle: 'dash' });
     const optLoad = $('#options-load-btn');
     if (optLoad) optLoad.addEventListener('click', () => {
       const sel = $('#options-underlying');
@@ -662,6 +797,8 @@
   TP.selectChart = selectChart;
   TP.renderQuotes = renderQuotes;
   TP.updateSymbolList = updateSymbolList;
+  TP.loadVenues = loadVenues;
+  TP.loadCompanyInsight = loadCompanyInsight;
   TP.globalSearch = globalSearch;
   TP.lookupSymbol = lookupSymbol;
   TP.renderSearchResults = renderSearchResults;

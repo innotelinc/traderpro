@@ -510,6 +510,16 @@ CREATE TABLE IF NOT EXISTS ticket_orders (
     meta_json VARCHAR
 );
 
+CREATE TABLE IF NOT EXISTS ticket_events (
+    event_id VARCHAR PRIMARY KEY,
+    ts BIGINT,
+    account_id VARCHAR,
+    order_id VARCHAR,
+    symbol VARCHAR,
+    event_type VARCHAR,
+    detail_json VARCHAR
+);
+
 CREATE TABLE IF NOT EXISTS execution_audit (
     audit_id VARCHAR PRIMARY KEY,
     ts BIGINT,
@@ -525,6 +535,17 @@ CREATE TABLE IF NOT EXISTS execution_audit (
     broker_order_id VARCHAR,
     request_json VARCHAR,
     response_json VARCHAR,
+    error VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS live_checks (
+    check_id VARCHAR PRIMARY KEY,
+    ts BIGINT,
+    broker VARCHAR,
+    ok BOOLEAN,
+    environment VARCHAR,
+    real_money BOOLEAN,
+    summary_json VARCHAR,
     error VARCHAR
 );
 """

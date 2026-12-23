@@ -163,6 +163,8 @@
     }
     $('#ov-risk').innerHTML = riskHtml;
 
+    const ovPulse = $('#ov-pulse');
+    if (ovPulse) ovPulse.innerHTML = TP.pulseHtml(s.pulse || {});
     $('#ov-news').innerHTML = TP.newsHtml(s.news || []);
   }
 
@@ -386,6 +388,7 @@
 
     const form = $('#sniper-form');
     if (form) form.addEventListener('submit', submitSniperForm);
+    TP.attachSymbolSearch($('#sniper-symbols'), $('#sniper-symbols-list'), { allowCrypto: true });
     const rejToggle = $('#sniper-rejected-toggle');
     if (rejToggle) rejToggle.addEventListener('click', () => {
       state.sniper.rejectedOpen = !state.sniper.rejectedOpen;

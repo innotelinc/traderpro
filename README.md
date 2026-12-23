@@ -150,6 +150,10 @@ and recent feed errors instead of hiding them.
 | `ALPACA_ENV` | `paper` | `paper` (Alpaca paper endpoint) or `live` (real money). |
 | `DESK_LIVE_TRADING` | unset | Must equal `I_UNDERSTAND_REAL_ORDERS` to unlock live order submission. |
 | `DESK_LIVE_MAX_NOTIONAL` | `5000` | Server-side USD notional cap for one live order (options use a 100x multiplier; clamped to 10 through 10,000,000). |
+| `DESK_TICKET_PROTECTIONS` | `1` (on) | Set `0`, `off`, or `false` to disable all sim-ticket protections (cooldown, losing-close lock, daily loss lock). |
+| `DESK_TICKET_COOLDOWN_MINUTES` | `60` | Per-symbol buy cooldown after a losing sell fill in the sim ticket; `0` disables it (0 to 1440). |
+| `DESK_TICKET_MAX_LOSING_CLOSES_PER_DAY` | `3` | Losing-close lock on new sim-ticket buys until the next UTC day; `0` disables it (0 to 100). |
+| `DESK_TICKET_DAILY_LOSS_PCT` | `2` | Daily realized-loss lock as a percent of starting ticket cash; `0` disables it (0 to 100). |
 
 ## Commands
 
@@ -198,9 +202,12 @@ multi-provider public data, aligned correlation candles, and news pulse (OpenBB,
 (yorkeccak/finance), and for innotelinc/cashflow: Public.com live routing with secret-to-token
 exchange, real-money confirmation on unlock and every order, quote-quality gates, a wheel
 planner for US options, and the two-book paper cashflow ledger. All 14 entries have adapted
-features; `partial` means only part of the source scope is adapted. Not included: market
-making, colocated low-latency execution, RL model zoo, multi-leg options routing, and options
-chain history.
+features and none claims full parity. `implemented` means the listed adapted scope is built;
+`partial` marks the thin adaptations: **TradeMaster** (one tabular Q-learning agent), **QuantDinger**
+(rule automation and a small local lab), **Stock-Prediction-Models** (four small CPU models), and
+**worldmonitor** (one RSS pulse panel). Each partial row lists its limits in Connections. Not
+included: market making, colocated low-latency execution, a deep RL library, multi-leg options
+routing, and options chain history.
 
 ## Deployment
 
@@ -220,11 +227,12 @@ NPM, and DNS steps and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for internal
   investment advice. No profitability is promised or implied.
 - News sentiment is a transparent lexicon baseline; public RSS feeds only expose recent items.
 - Paper fills use public top-of-book quotes plus costs and are simulations, not real fills.
-- The live Public.com and Alpaca adapters are mock-tested only and are not verified against
-  funded accounts. Public.com live orders are real money; use small limits and check the
-  brokerage account after every order.
-- Resting limit orders in the sim ticket do not auto-fill; the sim ticket has no option order
-  routing (crypto or stock). Live routing supports single-leg OCC option limit orders only;
+- The Public.com adapter is verified against the live account with read-only snapshots and
+  connection tests; live orders still carry risk. The Alpaca adapter is mock-tested only. Public.com
+  live orders are real money; use small limits and check the brokerage account after every order.
+- Resting limit orders in the sim ticket stay open until sync (manual, automation, or paper loop)
+  sees a marketable quote; the sim ticket has no option order routing (crypto or stock). Live
+  routing supports single-leg OCC option limit orders only;
   multi-leg spreads and the cashflow wheel planner are not automatic order routes.
 - Automation ticket orders are simulated market buys only. They need an eligible LONG spot
   crypto, stock, or ETF setup that passes the rule grade and caps, plus a fresh quote with a

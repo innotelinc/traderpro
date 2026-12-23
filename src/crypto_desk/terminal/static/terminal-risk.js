@@ -12,8 +12,68 @@
     state.summary = results[1];
     applyShell();
     renderRisk();
-    // The correlation monitor calls public candle providers; never hold up the risk panels for it.
+    // The correlation monitor and allocation planner call public candle providers; never hold up the risk panels for them.
     loadCorrelation().catch(() => {});
+    loadAllocation().catch(() => {});
+  }
+
+  async function loadAllocation() {
+    let timer = null;
+    try {
+      const timeout = new Promise((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Allocation request timed out after 20 seconds.')), 20000);
+      });
+      state.allocation = await Promise.race([api('/api/terminal/allocation'), timeout]);
+    } catch (err) {
+      state.allocation = { error: (err && err.message) || String(err) };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    renderAllocation();
+  }
+
+  function renderAllocation() {
+    const data = state.allocation || {};
+    const box = $('#risk-alloc');
+    const badge = $('#risk-alloc-badge');
+    const pairsEl = $('#risk-alloc-pairs');
+    const notesEl = $('#risk-alloc-notes');
+    if (!box) return;
+    if (data.error) {
+      if (badge) { badge.textContent = 'UNAVAILABLE'; badge.className = 'badge badge-warn'; }
+      box.innerHTML = '<div class="empty">Allocation planner unavailable: ' + esc(data.error) + '</div>';
+      if (pairsEl) pairsEl.innerHTML = '';
+      if (notesEl) notesEl.textContent = '';
+      return;
+    }
+    const rows = data.rows || [];
+    const okRows = rows.filter((r) => r.ok);
+    if (!okRows.length) {
+      if (badge) { badge.textContent = 'NO SYMBOLS'; badge.className = 'badge badge-locked'; }
+      box.innerHTML = '<div class="empty">' + (rows.length
+        ? 'No watchlist symbol has enough daily history and non-zero volatility for the allocation plan.'
+        : 'Add watchlist symbols to build the allocation plan.') + '</div>';
+      if (pairsEl) pairsEl.innerHTML = '';
+      if (notesEl) notesEl.textContent = [(data.reasons || []).join(' '), data.notes || ''].filter(Boolean).join(' ');
+      return;
+    }
+    if (badge) { badge.textContent = 'PLAN READY'; badge.className = 'badge badge-ok'; }
+    box.innerHTML = '<table class="data-table"><thead><tr><th>Symbol</th><th>Class</th><th class="num">Ann. vol</th><th class="num">Target weight</th><th class="num">Risk share</th><th class="num">Obs.</th><th>Status</th></tr></thead><tbody>' +
+      rows.map((r) => {
+        if (!r.ok) {
+          return '<tr><td><strong>' + esc(r.symbol || '?') + '</strong></td><td>' + esc(TP.assetClassLabel(r.asset_class)) + '</td><td class="num muted">—</td><td class="num muted">—</td><td class="num muted">—</td><td class="num">' + esc(fmtNum(r.observations, 0)) + '</td><td class="wrap muted">' + esc(r.error || 'unavailable') + '</td></tr>';
+        }
+        return '<tr><td><strong>' + esc(r.symbol) + '</strong><div class="fine-print">' + esc(r.name || '') + '</div></td><td>' + esc(TP.assetClassLabel(r.asset_class)) + '</td><td class="num">' + esc(fmtPct(r.annualized_volatility, 1, false)) + '</td><td class="num"><strong>' + esc(fmtPct(r.weight, 1, false)) + '</strong></td><td class="num">' + esc(r.risk_contribution === null || r.risk_contribution === undefined ? '—' : fmtPct(r.risk_contribution, 1, false)) + '</td><td class="num">' + esc(fmtNum(r.observations, 0)) + '</td><td><span class="badge badge-ok">OK</span></td></tr>';
+      }).join('') + '</tbody></table>';
+    if (pairsEl) {
+      const chips = [
+        '<span class="chip chip-muted">Allocated ' + esc(fmtPct(data.allocated_weight, 1, false)) + '</span>',
+        '<span class="chip chip-muted">Cash ' + esc(fmtPct(data.cash_weight, 1, false)) + '</span>',
+        '<span class="chip chip-muted">Cap ' + esc(fmtPct(data.max_weight, 0, false)) + ' per symbol · ' + esc(String(data.lookback_days || 60)) + '-day lookback</span>',
+      ];
+      pairsEl.innerHTML = chips.join('');
+    }
+    if (notesEl) notesEl.textContent = [(data.reasons || []).join(' '), data.notes || ''].filter(Boolean).join(' ');
   }
 
   async function loadCorrelation() {

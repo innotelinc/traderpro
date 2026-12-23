@@ -2,7 +2,9 @@
 
 The ticket is a separate paper ledger from the strategy paper account. Market orders and
 marketable limit orders fill against the current public top of book. Resting limit orders
-are recorded as open and do not fill later in this build. No real order is sent here.
+are recorded as open and fill later on order sync (manual sync, automation, or the background
+paper loop). Protections, the order event journal, and order sync live in the sibling module
+ticket_ops.py. No real order is sent here.
 """
 
 from __future__ import annotations
@@ -16,10 +18,24 @@ from ..config import CostConfig, Settings
 from ..db import Database
 from ..paper.broker import PaperBroker
 from ..utils import json_dumps, new_id, utc_now_ms
+from .ticket_ops import (
+    EPS,
+    EVENT_COLUMNS,
+    PROTECTION_COOLDOWN_MS,
+    PROTECTION_DAILY_LOSS_PCT,
+    PROTECTION_MAX_LOSSES_PER_DAY,
+    TICKET_ACCOUNT_ID,
+    TICKET_STARTING_CASH,
+    ProtectionConfig,
+    _parse_order_row,
+    _record_event,
+    process_open_ticket_orders as _process_open_ticket_orders_impl,
+    protection_config_from_settings,
+    ticket_events,
+    ticket_protections as _ticket_protections_impl,
+)
 from .universe import get_instrument
 
-TICKET_ACCOUNT_ID = "sim-ticket"
-TICKET_STARTING_CASH = 100_000.0
 MAX_ORDER_PCT = 0.25
 STOCK_COSTS = CostConfig(fee_bps=0.0, slippage_bps=2.0, impact_coeff_bps=5.0, max_impact_bps=30.0)
 TICKET_ASSET_CLASSES = {"crypto", "stock", "etf"}
@@ -31,7 +47,6 @@ ORDER_COLUMNS = [
 ]
 POSITION_COLUMNS = ["account_id", "symbol", "asset_class", "quantity", "avg_entry_price", "updated_at"]
 
-EPS = 1e-12
 _LEDGER_LOCK = threading.RLock()
 
 
@@ -57,6 +72,15 @@ def ensure_ticket_account(
     )
     row = db.query("SELECT * FROM ticket_accounts WHERE account_id = ?", [account_id]).iloc[0]
     return row.to_dict()
+
+
+def ticket_protections(
+    db: Database, *, now_ms: int | None = None, config: ProtectionConfig | Any | None = None,
+) -> dict[str, Any]:
+    """Compatibility wrapper: resolve the clock here and delegate to ticket_ops."""
+    return _ticket_protections_impl(
+        db, now_ms=now_ms if now_ms is not None else int(utc_now_ms()), config=config,
+    )
 
 
 def _normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -115,6 +139,7 @@ def _build_preview(
     max_all_in: float | None = None,
     require_spread: bool = False,
     max_quote_age_seconds: float | None = None,
+    protection_config: ProtectionConfig | Any | None = None,
 ) -> dict[str, Any]:
     order = _normalize_payload(payload)
     inst = order["instrument"]
@@ -193,6 +218,23 @@ def _build_preview(
             notional >= float(settings.min_trade_notional),
             f"order {notional:,.2f}, minimum {float(settings.min_trade_notional):,.2f}",
         )
+        protections = ticket_protections(
+            db, config=protection_config if protection_config is not None else protection_config_from_settings(settings),
+        )
+        sym_prot = (protections.get("symbols") or {}).get(inst.symbol) or {}
+        cooldown_until = sym_prot.get("cooldown_until")
+        if not protections.get("enabled", True):
+            check("protection", True, "ticket protections are disabled by server setting")
+        elif protections.get("buy_blocked"):
+            check("protection", False, protections.get("block_reason") or "ticket protection active")
+        elif cooldown_until and int(cooldown_until) > utc_now_ms():
+            minutes = max(1, math.ceil((int(cooldown_until) - utc_now_ms()) / 60_000))
+            check(
+                "protection", False,
+                f"{inst.symbol} cooldown active for {minutes} more minute(s) after a losing close",
+            )
+        else:
+            check("protection", True, "no ticket protection active")
     else:
         check(
             "position_available",
@@ -339,17 +381,80 @@ def _submit_ticket_order_locked(
         row = _order_row(
             order_id, account_id, now, preview, status="open", fill_price=None, fee=0.0,
             slippage_cost=0.0, notional=float(preview["quantity"] * float(preview["limit_price"] or 0.0)),
-            realized_pnl=0.0, meta=meta | {"note": "resting limit orders do not auto-fill in this build"},
+            realized_pnl=0.0, meta=meta | {"note": "resting limit order; fills on sync when the public quote crosses the limit"},
         )
         db.insert_rows("ticket_orders", ORDER_COLUMNS, [row])
-        return {"status": "open", "order": _parse_order_row(row), "preview": preview, "message": "Resting limit order recorded as open (no auto-fill in this build)."}
+        _record_event(
+            db, order_id=order_id, symbol=preview["symbol"], event_type="submitted", ts=now,
+            detail={
+                "status": "open", "side": preview["side"], "order_type": "limit",
+                "limit_price": preview["limit_price"], "quantity": preview["quantity"],
+            },
+        )
+        return {
+            "status": "open", "order": _parse_order_row(row), "preview": preview,
+            "message": "Resting limit order recorded as open. Sync open orders or wait for the paper loop to fill it when the quote crosses the limit.",
+        }
 
+    realized_pnl = _apply_fill_locked(db, preview, now)
+    side = preview["side"]
+    fill_price = float(preview["fill_price"])
+    fee = float(preview["fee"])
+    notional = float(preview["notional"])
+    slippage_cost = float(preview["slippage_cost"])
+    row = _order_row(
+        order_id, account_id, now, preview, status="filled", fill_price=fill_price, fee=fee,
+        slippage_cost=slippage_cost, notional=notional, realized_pnl=realized_pnl, meta=meta,
+    )
+    db.insert_rows("ticket_orders", ORDER_COLUMNS, [row])
+    _record_event(
+        db, order_id=order_id, symbol=preview["symbol"], event_type="filled", ts=now,
+        detail={
+            "status": "filled", "side": side, "order_type": preview["order_type"],
+            "quantity": preview["quantity"], "fill_price": fill_price, "fee": fee, "realized_pnl": realized_pnl,
+        },
+    )
+    return {"status": "filled", "order": _parse_order_row(row), "preview": preview, "message": f"Simulated {side} filled at {fill_price:,.6g}."}
+
+
+def _cancel_unbacked_sell_orders_locked(db: Database, symbol: str, remaining_qty: float, now: int) -> None:
+    """Cancel resting sell limits that exceed the remaining position after a sell fill."""
+    frame = db.query(
+        "SELECT * FROM ticket_orders WHERE account_id = ? AND symbol = ? AND status = 'open' AND side = 'sell'",
+        [TICKET_ACCOUNT_ID, symbol],
+    )
+    if frame.empty:
+        return
+    reason = f"position {symbol} closed" if remaining_qty <= 1e-10 else f"position {symbol} reduced"
+    for raw in frame.to_dict(orient="records"):
+        oid = str(raw.get("order_id") or "")
+        qty = float(raw.get("quantity") or 0.0)
+        if qty <= remaining_qty + EPS:
+            continue
+        meta = _parse_order_row(raw).get("meta") or {}
+        meta["cancelled_at"] = now
+        meta["cancel_reason"] = reason
+        db.execute(
+            "UPDATE ticket_orders SET status = 'cancelled', meta_json = ? WHERE account_id = ? AND order_id = ?",
+            [json_dumps(meta), TICKET_ACCOUNT_ID, oid],
+        )
+        _record_event(
+            db, order_id=oid, symbol=symbol, event_type="cancelled", ts=now,
+            detail={"status": "cancelled", "reason": reason, "unbacked": True},
+        )
+
+
+def _apply_fill_locked(
+    db: Database, preview: dict[str, Any], now: int
+) -> float:
+    """Apply cash and position changes for one fill preview. Caller must hold the ledger lock."""
+    account_id = str(preview["account_id"])
     side = preview["side"]
     qty = float(preview["quantity"])
     fill_price = float(preview["fill_price"])
     fee = float(preview["fee"])
     notional = float(preview["notional"])
-    slippage_cost = float(preview["slippage_cost"])
+    realized_pnl = 0.0
     with db.session() as con:
         acc_row = con.execute("SELECT cash FROM ticket_accounts WHERE account_id = ?", [account_id]).fetchone()
         if acc_row is None:
@@ -373,7 +478,6 @@ def _submit_ticket_order_locked(
                 "INSERT INTO ticket_positions (account_id, symbol, asset_class, quantity, avg_entry_price, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
                 [account_id, preview["symbol"], preview["asset_class"], float(new_qty), float(new_avg), now],
             )
-            realized_pnl = 0.0
         else:
             if held_qty <= 0 or qty > held_qty + 1e-9:
                 raise ValueError("cannot sell more than the simulated position")
@@ -389,12 +493,20 @@ def _submit_ticket_order_locked(
                     [float(new_qty), now, account_id, preview["symbol"]],
                 )
         con.execute("UPDATE ticket_accounts SET cash = ?, updated_at = ? WHERE account_id = ?", [float(cash), now, account_id])
-    row = _order_row(
-        order_id, account_id, now, preview, status="filled", fill_price=fill_price, fee=fee,
-        slippage_cost=slippage_cost, notional=notional, realized_pnl=realized_pnl, meta=meta,
+    if side == "sell":
+        _cancel_unbacked_sell_orders_locked(db, preview["symbol"], float(new_qty), now)
+    return float(realized_pnl)
+
+
+def process_open_ticket_orders(
+    settings: Settings, db: Database, providers: Any, *, now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Compatibility wrapper: resolve the clock here and delegate order sync to ticket_ops."""
+    return _process_open_ticket_orders_impl(
+        settings, db, providers,
+        now_ms=now_ms if now_ms is not None else int(utc_now_ms()),
+        config=protection_config_from_settings(settings),
     )
-    db.insert_rows("ticket_orders", ORDER_COLUMNS, [row])
-    return {"status": "filled", "order": _parse_order_row(row), "preview": preview, "message": f"Simulated {side} filled at {fill_price:,.6g}."}
 
 
 def submit_ticket_order(
@@ -415,17 +527,6 @@ def submit_ticket_order(
             origin=origin, max_all_in=max_all_in,
             require_spread=require_spread, max_quote_age_seconds=max_quote_age_seconds,
         )
-
-
-def _parse_order_row(row: dict[str, Any]) -> dict[str, Any]:
-    out = dict(row)
-    raw = out.pop("meta_json", None)
-    try:
-        parsed = json.loads(raw) if raw else {}
-        out["meta"] = parsed if isinstance(parsed, dict) else {}
-    except (TypeError, ValueError, json.JSONDecodeError):
-        out["meta"] = {}
-    return out
 
 
 def automation_orders_since(db: Database, since_ms: int, *, rule_id: str | None = None) -> dict[str, Any]:
@@ -471,7 +572,9 @@ def _market_price(providers: Any, asset_class: str, symbol: str) -> tuple[float 
     return float(price), str(quote.get("source") or "public")
 
 
-def cancel_ticket_order(db: Database, order_id: str, *, providers: Any = None) -> dict[str, Any]:
+def cancel_ticket_order(
+    db: Database, order_id: str, *, providers: Any = None, protection_config: ProtectionConfig | Any | None = None,
+) -> dict[str, Any]:
     """Cancel one open resting limit order. Filled or already-cancelled orders are rejected."""
     oid = str(order_id or "").strip()
     if not oid:
@@ -486,14 +589,20 @@ def cancel_ticket_order(db: Database, order_id: str, *, providers: Any = None) -
         if str(row.get("status") or "").lower() != "open":
             raise ValueError(f"only open orders can be cancelled (status: {row.get('status')})")
         meta = _parse_order_row(row).get("meta") or {}
-        meta["cancelled_at"] = int(utc_now_ms())
+        cancelled_at = int(utc_now_ms())
+        meta["cancelled_at"] = cancelled_at
+        meta["cancel_reason"] = "user cancel"
         db.execute(
             "UPDATE ticket_orders SET status = ?, meta_json = ? WHERE account_id = ? AND order_id = ?",
             ["cancelled", json_dumps(meta), TICKET_ACCOUNT_ID, oid],
         )
+        _record_event(
+            db, order_id=oid, symbol=str(row.get("symbol") or ""), event_type="cancelled", ts=cancelled_at,
+            detail={"status": "cancelled", "reason": "user cancel"},
+        )
     return {
         "cancelled": True, "order_id": oid, "message": "Resting limit order cancelled.",
-        "ticket": ticket_portfolio(db, order_limit=30, providers=providers),
+        "ticket": ticket_portfolio(db, order_limit=30, providers=providers, protection_config=protection_config),
     }
 
 
@@ -520,14 +629,22 @@ def close_ticket_position(
         })
     fill_price = (result.get("preview") or {}).get("fill_price")
     result["message"] = f"Closed ticket position {sym}: simulated sell {qty:,.8g} filled at {float(fill_price or 0.0):,.6g}."
-    result["ticket"] = ticket_portfolio(db, order_limit=30, providers=providers)
+    result["ticket"] = ticket_portfolio(
+        db, order_limit=30, providers=providers, protection_config=protection_config_from_settings(settings),
+    )
     return result
 
 
-def ticket_portfolio(db: Database, *, order_limit: int = 25, providers: Any = None) -> dict[str, Any]:
+def ticket_portfolio(
+    db: Database, *, order_limit: int = 25, providers: Any = None,
+    protection_config: ProtectionConfig | Any | None = None,
+) -> dict[str, Any]:
     frame = db.query("SELECT * FROM ticket_accounts WHERE account_id = ?", [TICKET_ACCOUNT_ID])
     if frame.empty:
-        return {"exists": False, "account_id": TICKET_ACCOUNT_ID, "positions": [], "orders": [], "cashflow": {}}
+        return {
+            "exists": False, "account_id": TICKET_ACCOUNT_ID, "positions": [], "orders": [], "events": [],
+            "protections": ticket_protections(db, config=protection_config), "cashflow": {},
+        }
     account = frame.iloc[0].to_dict()
     raw_positions = db.query(
         "SELECT * FROM ticket_positions WHERE account_id = ? ORDER BY symbol", [TICKET_ACCOUNT_ID]
@@ -583,6 +700,8 @@ def ticket_portfolio(db: Database, *, order_limit: int = 25, providers: Any = No
         "open_positions": len(positions),
         "positions": positions,
         "orders": orders,
+        "events": ticket_events(db, limit=25),
+        "protections": ticket_protections(db, config=protection_config),
         "open_orders": open_orders,
         "cashflow": {
             "starting_cash": starting_cash,
@@ -603,9 +722,15 @@ def ticket_portfolio(db: Database, *, order_limit: int = 25, providers: Any = No
 
 
 __all__ = [
+    "EPS",
+    "EVENT_COLUMNS",
     "MAX_ORDER_PCT",
     "ORDER_COLUMNS",
     "POSITION_COLUMNS",
+    "PROTECTION_COOLDOWN_MS",
+    "PROTECTION_DAILY_LOSS_PCT",
+    "PROTECTION_MAX_LOSSES_PER_DAY",
+    "ProtectionConfig",
     "STOCK_COSTS",
     "TICKET_ACCOUNT_ID",
     "TICKET_ASSET_CLASSES",
@@ -615,6 +740,10 @@ __all__ = [
     "close_ticket_position",
     "ensure_ticket_account",
     "preview_ticket",
+    "process_open_ticket_orders",
+    "protection_config_from_settings",
     "submit_ticket_order",
+    "ticket_events",
     "ticket_portfolio",
+    "ticket_protections",
 ]

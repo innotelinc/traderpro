@@ -15,10 +15,24 @@
     return KIND_LABELS[kind] || String(kind || 'rule');
   }
 
+  const RULE_SYMBOL_HINTS = [
+    'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'XRP/USDT', 'BTC-USD', 'ETH-USD',
+    'SPCX', 'AAPL', 'MSFT', 'NVDA', 'TSLA', 'AMZN', 'GOOGL', 'META', 'AMD', 'AVGO', 'SPY', 'QQQ', 'IWM', 'DIA', 'GLD',
+  ];
+
+  function updateRuleSymbolList() {
+    const list = $('#rule-symbols-list');
+    if (!list) return;
+    const set = new Set(RULE_SYMBOL_HINTS);
+    ((state.summary && state.summary.watchlist) || []).forEach((w) => set.add(w.symbol));
+    list.innerHTML = Array.from(set).map((s) => '<option value="' + esc(s) + '"></option>').join('');
+  }
+
   async function loadAutomation() {
     const data = await api('/api/terminal/automation');
     state.automation.rules = data.rules || [];
     state.automation.runs = data.runs || [];
+    updateRuleSymbolList();
     renderAutomation();
   }
 
@@ -26,7 +40,7 @@
     const cond = r.conditions || {};
     const parts = ['Every ' + r.interval_seconds + 's', scopeLabel(r.asset_class), 'TF ' + (r.timeframe || 'auto')];
     if ((r.symbols || []).length) parts.push(r.symbols.join(', '));
-    else parts.push('curated universe');
+    else parts.push('broad default universe');
     let extra = '';
     if (r.kind === 'sniper_scan') {
       extra = 'Filters: min score ' + (cond.min_score !== undefined ? cond.min_score : '—') +

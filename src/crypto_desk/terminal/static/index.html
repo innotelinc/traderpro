@@ -40,6 +40,10 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10h-2a8 8 0 1 1-8-8V2zm0 4a6 6 0 1 0 6 6h-2a4 4 0 1 1-4-4V6zm0 4a2 2 0 1 0 2 2h3a5 5 0 1 0-5-5v3z"/></svg>
         <span>Sniper</span><b id="nav-sniper-count" class="nav-count" hidden>0</b>
       </button>
+      <button class="nav-item" data-view="live" id="nav-live" type="button" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v14H4V4zm2 2v10h12V6H6zm2 7 3-3 2 2 3-4 1.5 1.1-4.1 5.4-2.1-2.1-1.4 1.4L8 13z"/></svg>
+        <span>Live</span><b id="nav-live-tag" class="nav-count" hidden>LIVE</b>
+      </button>
       <button class="nav-item" data-view="markets" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l6-6 4 4 8-8v5h-2V9.4l-6 6-4-4-4.6 4.6L3 17z"/></svg>
         <span>Markets</span>
@@ -124,6 +128,7 @@
 
       <div class="card">
         <div class="card-head"><div><h2>Global pulse</h2><p class="card-sub">Recent stored public RSS headlines with lexicon sentiment.</p></div><button id="ov-research-open" class="link-btn" type="button">Open Research</button></div>
+        <div id="ov-pulse" class="chips"></div>
         <div id="ov-news" class="news-list"><div class="empty">No stored news yet.</div></div>
       </div>
     </section>
@@ -134,7 +139,7 @@
         <div>
           <div class="eyebrow">Sniper scanner</div>
           <h1>High-conviction setups</h1>
-          <p class="muted">Causal trend, momentum, volume, structure, spread, and volatility scoring with an ATR risk plan. Paper-only.</p>
+          <p class="muted">Causal trend, momentum, volume, structure, spread, and volatility scoring with an ATR risk plan. Paper-only. Default scans cover top liquid US stocks/ETFs, your watchlist, all crypto pairs, and option underlyings. Enter any US ticker to scan it.</p>
         </div>
       </div>
       <div class="card">
@@ -149,7 +154,8 @@
             <select id="sniper-grade"><option value="55">C · 55+</option><option value="65" selected>B · 65+</option><option value="75">A · 75+</option><option value="85">A+ · 85+</option></select>
           </div>
           <div class="field"><label for="sniper-symbols">Symbols (optional)</label>
-            <input id="sniper-symbols" type="text" placeholder="BTC/USDT,AAPL,AAPL" autocomplete="off">
+            <input id="sniper-symbols" type="text" list="sniper-symbols-list" placeholder="Any ticker(s): SPCX, AMD, BTC/USDT" autocomplete="off">
+            <datalist id="sniper-symbols-list"></datalist>
           </div>
           <div class="field"><label for="sniper-risk">Risk per trade %</label>
             <input id="sniper-risk" type="number" value="1" min="0.05" max="10" step="0.05">
@@ -160,6 +166,7 @@
           <div class="field field-submit"><button id="sniper-scan-btn" class="btn btn-primary" type="submit">Run scan</button></div>
         </form>
         <div id="sniper-meta" class="meta-line"></div>
+        <div class="fine-print">Leave symbols empty to scan the default universe: top liquid US stocks and ETFs plus your watchlist, all 8 crypto pairs, and preset option underlyings. Type any US-listed ticker, crypto pair, or option underlying to scan it.</div>
       </div>
       <div id="sniper-stats" class="stat-strip"></div>
       <div id="sniper-candidates" class="setup-grid"><div class="card empty">No scan loaded yet. Run a scan or wait for the automation rule.</div></div>
@@ -179,7 +186,7 @@
         <div>
           <div class="eyebrow">Markets</div>
           <h1>Live public markets</h1>
-          <p class="muted">Crypto spot from OKX, stocks and ETFs from public feeds. Search any US ticker or company name, or an OCC option symbol, beyond the preset quotes. Select a row to load its chart.</p>
+          <p class="muted">Crypto spot from OKX with a Coinbase cross-venue check, stocks and ETFs from public feeds, plus SEC EDGAR company insight. Search any US ticker or company name, or an OCC option symbol, beyond the preset quotes. Select a row to load its chart.</p>
         </div>
         <div class="head-actions">
           <button id="quotes-refresh-btn" class="btn btn-ghost" type="button">Refresh quotes</button>
@@ -212,12 +219,22 @@
             <div><h2 id="chart-title">Select an instrument</h2><div id="chart-source" class="card-sub">Public chart</div></div>
             <div class="chart-actions">
               <div class="segmented" id="chart-timeframes" role="group" aria-label="Chart timeframe"></div>
+              <button id="chart-company-btn" class="btn btn-ghost btn-sm" type="button">Company insight</button>
               <button id="chart-trade-btn" class="btn btn-ghost btn-sm" type="button">Prefill ticket</button>
             </div>
           </div>
           <canvas id="price-chart" class="chart-canvas" style="height:340px"></canvas>
           <div id="chart-stats" class="stat-strip compact"></div>
+          <div id="company-insight" class="subcard" hidden></div>
         </div>
+      </div>
+      <div class="card" id="venues-card">
+        <div class="card-head">
+          <div><h2>Cross-venue check</h2><p class="card-sub">OKX (USDT) vs Coinbase (USD) top-of-book: spread, cross-gap, and where each side is cheaper.</p></div>
+          <button id="venues-refresh-btn" class="btn btn-ghost btn-sm" type="button">Refresh venues</button>
+        </div>
+        <div id="venues" class="table-wrap"><div class="empty">Loading cross-venue quotes…</div></div>
+        <div id="venues-meta" class="meta-line"></div>
       </div>
     </section>
 
@@ -284,7 +301,7 @@
           <div class="field"><label for="rule-timeframe">Timeframe</label>
             <select id="rule-timeframe"><option value="auto">Auto</option><option value="15m">15m</option><option value="1h">1h</option><option value="4h">4h</option><option value="1d">1d</option></select>
           </div>
-          <div class="field"><label for="rule-symbols">Symbols (optional, comma separated)</label><input id="rule-symbols" type="text" placeholder="BTC/USDT,AAPL or option underlyings"></div>
+          <div class="field"><label for="rule-symbols">Symbols (optional, comma separated; empty = default universe)</label><input id="rule-symbols" type="text" list="rule-symbols-list" placeholder="Any ticker: SPCX, AMD, BTC/USDT, BTC-USD" autocomplete="off"><datalist id="rule-symbols-list"></datalist></div>
           <div class="field"><label for="rule-interval">Interval (seconds)</label><input id="rule-interval" type="number" min="30" max="86400" value="300" required></div>
           <div class="field check-field"><label><input id="rule-enabled" type="checkbox" checked> Enabled</label></div>
           <div class="field check-field"><label><input id="rule-notify" type="checkbox"> Send Telegram alert when triggered</label></div>
@@ -309,6 +326,7 @@
         </form>
       </div>
       <div id="automation-meta" class="meta-line"></div>
+      <div class="fine-print" style="margin-bottom:0.7rem">Leave symbols empty to use the broad default universe for the rule kind: top liquid US stocks/ETFs plus watchlist for Sniper scans, and preset crypto plus stock/ETF option underlyings for options reviews. Any US ticker or supported crypto pair works in the symbols field. Rules never send live orders.</div>
       <div id="automation-rules" class="rule-grid"><div class="card empty">Loading automation rules…</div></div>
       <div class="card">
         <div class="card-head"><div><h2>Run history</h2><p class="card-sub">Append-only audit log of rule executions, including simulated paper ticket orders.</p></div></div>
@@ -360,13 +378,25 @@
       <div class="portfolio-layout">
         <div class="stack">
           <div id="pf-ticket-cards" class="kpi-grid compact-grid"></div>
+          <div id="pf-ticket-protections" class="meta-line"></div>
           <div class="card">
             <div class="card-head"><div><h2>Ticket positions</h2><p class="card-sub">Separate from the strategy paper account. Marked at public quotes; close any position with a simulated market sell.</p></div></div>
             <div id="pf-ticket-positions" class="table-wrap"><div class="empty">No ticket positions.</div></div>
           </div>
           <div class="card">
-            <div class="card-head"><div><h2>Ticket orders</h2><p class="card-sub">Market and marketable-limit fills at public top of book plus costs. Cancel resting limit orders here.</p></div></div>
+            <div class="card-head">
+              <div><h2>Ticket orders</h2><p class="card-sub">Market and marketable-limit fills at public top of book plus costs. Resting limits fill on sync or the paper loop when the quote crosses the limit.</p></div>
+              <div class="btn-row">
+                <button id="pf-ticket-sync-btn" class="btn btn-ghost btn-sm" type="button">Sync open orders</button>
+                <button id="pf-ticket-export-btn" class="btn btn-ghost btn-sm" type="button">Export CSV</button>
+              </div>
+            </div>
             <div id="pf-ticket-orders" class="table-wrap"><div class="empty">No ticket orders yet.</div></div>
+            <div id="pf-ticket-sync-note" class="meta-line"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><div><h2>Ticket order journal</h2><p class="card-sub">Append-only order events: submitted, filled, and cancelled.</p></div></div>
+            <div id="pf-ticket-events" class="table-wrap"><div class="empty">No ticket events yet.</div></div>
           </div>
         </div>
         <div class="card ticket-card">
@@ -394,7 +424,7 @@
               </div>
               <div class="field"><label for="ticket-limit">Limit price</label><input id="ticket-limit" type="number" step="any" min="0" placeholder="Required for limit" disabled></div>
             </div>
-            <div class="meta-line" id="ticket-help">Market orders fill at the public ask (buy) or bid (sell) plus the configured cost model.</div>
+                <div class="meta-line" id="ticket-help">Market orders fill at the public ask (buy) or bid (sell) plus the configured cost model.</div>
             <div class="btn-row">
               <button id="ticket-preview-btn" class="btn btn-ghost" type="button">Preview order</button>
               <button id="ticket-submit-btn" class="btn btn-primary" type="button" disabled>Submit simulated order</button>
@@ -431,6 +461,12 @@
         <div id="risk-corr" class="table-wrap"><div class="empty">Loading correlation monitor…</div></div>
         <div id="risk-corr-pairs" class="chips"></div>
         <div id="risk-corr-notes" class="fine-print"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Target allocation planner</h2><p class="card-sub">Inverse-volatility weights for up to 6 watchlist symbols, capped at 25% each. Unallocated weight stays in cash.</p></div><span id="risk-alloc-badge" class="badge badge-locked">LOADING</span></div>
+        <div id="risk-alloc" class="table-wrap"><div class="empty">Loading allocation plan…</div></div>
+        <div id="risk-alloc-pairs" class="chips"></div>
+        <div id="risk-alloc-notes" class="fine-print"></div>
       </div>
       <div class="card">
         <div class="card-head"><div><h2>Position size calculator</h2><p class="card-sub">Fixed fractional risk with a 25% maximum notional cap.</p></div></div>
@@ -472,7 +508,19 @@
         </div>
       </div>
       <div class="card">
-        <div class="card-head"><div><h2>Global pulse</h2><p class="card-sub">Stored public RSS headlines with lexicon sentiment.</p></div></div>
+        <div class="card-head"><div><h2>Research lab: RL agent &amp; model zoo</h2><p class="card-sub">Public candle research only. Causal features, 70/30 holdout split, one-way cost on each position change. No look-ahead.</p></div></div>
+        <div class="toolbar">
+          <select id="lab-asset" aria-label="Lab asset class"><option value="crypto">Crypto</option><option value="stock">Stock</option><option value="etf">ETF</option></select>
+          <input id="lab-symbol" class="search-input" type="text" value="BTC/USDT" placeholder="BTC/USDT or AAPL" aria-label="Lab symbol">
+          <select id="lab-timeframe" aria-label="Lab timeframe"><option value="15m">15m</option><option value="1h">1h</option><option value="4h">4h</option><option value="1d" selected>1d</option></select>
+          <button id="lab-run-btn" class="btn btn-primary" type="button">Run lab</button>
+        </div>
+        <div id="lab-meta" class="meta-line"></div>
+        <div id="lab-out"><div class="empty">Choose a symbol and run the lab to compare the Q-learning agent and prediction models on the holdout window.</div></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Global pulse</h2><p class="card-sub">Stored public RSS headlines with lexicon sentiment and a summary strip.</p></div></div>
+        <div id="research-pulse" class="chips"></div>
         <div id="research-news" class="news-list"><div class="empty">No stored news yet.</div></div>
       </div>
       <div class="grid-2">
@@ -484,6 +532,69 @@
           <div class="card-head"><div><h2>Latest report preview</h2><p class="card-sub">Loaded from /report on demand.</p></div></div>
           <div id="research-report"><div class="empty">Click "Load report preview" to fetch the latest Markdown report.</div></div>
         </div>
+      </div>
+    </section>
+
+    <!-- LIVE -->
+    <section id="view-live" class="view">
+      <div class="page-head">
+        <div>
+          <div class="eyebrow">Live brokerage · real money</div>
+          <h1>Live trading view</h1>
+          <p class="muted">Read-only Public.com account snapshot, affordability analysis for this account, and the guarded live limit ticket. Live orders need the server gate, an armed session, and real-money confirmation.</p>
+        </div>
+        <div class="head-actions">
+          <button id="lv-refresh-btn" class="btn btn-ghost" type="button">Refresh account</button>
+          <button id="lv-unlock-btn" class="btn btn-danger" type="button">Manage live session</button>
+          <button id="lv-disarm-btn" class="btn btn-ghost" type="button" hidden>Disarm session</button>
+        </div>
+      </div>
+      <div id="live-meta" class="meta-line"></div>
+      <div id="live-kpis" class="kpi-grid"><div class="card empty">Loading live account…</div></div>
+      <div class="card">
+        <div class="card-head"><div><h2>Live account analysis</h2><p class="card-sub">Checks and affordability use the broker snapshot, buying power, options level, latest Sniper scan, and watchlist quotes.</p></div><span id="live-analysis-badge" class="badge badge-locked">LOADING</span></div>
+        <div id="live-analysis-checks" class="stack"><div class="empty">Loading analysis…</div></div>
+        <div id="live-analysis-notes" class="fine-print"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>What fits this account</h2><p class="card-sub">Whole-unit cost for stocks and ETFs; fractional units for crypto. Prefill the live ticket from any row, including SPCX, AMD, or a top Sniper setup.</p></div></div>
+        <div id="live-analysis-opps" class="table-wrap"><div class="empty">Loading opportunities…</div></div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><div><h2>Live positions</h2><p class="card-sub">Public.com portfolio positions from the last account snapshot.</p></div></div>
+          <div id="live-positions" class="table-wrap"><div class="empty">Loading positions…</div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2>Session &amp; connection</h2><p class="card-sub">Read-only account test, session arming, and broker state.</p></div><span id="live-session-badge" class="badge badge-locked">NOT ARMED</span></div>
+          <div id="live-session-box" class="stack"></div>
+          <div class="btn-row" style="margin-top:0.7rem">
+            <button id="lv-test-btn" class="btn btn-ghost" type="button">Test Public.com connection</button>
+          </div>
+          <div id="lv-test-result" class="meta-line"></div>
+        </div>
+      </div>
+      <div class="card live-order-wrap" id="lv-order-card">
+        <div class="card-head"><div><h2>Live limit order ticket</h2><p class="card-sub">Only enabled when the gateway is unlocked and the session is armed. Limit DAY orders only; real money.</p></div><span id="lv-gate-badge" class="badge badge-locked">LOCKED</span></div>
+        <form id="lv-form" class="form-grid">
+          <div class="field"><label for="lv-asset">Asset class</label>
+            <select id="lv-asset"><option value="stock">Stock</option><option value="etf">ETF</option><option value="option">Option (OCC symbol)</option><option value="crypto">Crypto</option></select>
+          </div>
+          <div class="field"><label for="lv-symbol">Broker symbol</label>
+            <input id="lv-symbol" type="text" list="lv-symbol-list" placeholder="SPCX · AAPL · AAPL270115C00005000 · BTC/USD" autocomplete="off">
+            <datalist id="lv-symbol-list"></datalist>
+          </div>
+          <div class="field"><label for="lv-side">Side</label><select id="lv-side"><option value="buy">Buy</option><option value="sell">Sell</option></select></div>
+          <div id="lv-open-close-field" class="field" hidden><label for="lv-open-close">Position effect (options)</label><select id="lv-open-close"><option value="open">Open</option><option value="close">Close</option></select></div>
+          <div class="field"><label for="lv-qty">Quantity</label><input id="lv-qty" type="number" step="any" min="0" placeholder="1"></div>
+          <div class="field"><label for="lv-limit">Limit price (USD)</label><input id="lv-limit" type="number" step="any" min="0" placeholder="Required"></div>
+          <div class="field field-submit"><button id="lv-submit-btn" class="btn btn-danger" type="submit" disabled>Submit live limit order</button></div>
+        </form>
+        <div id="lv-order-note" class="fine-print">Orders go to Public.com when configured. Keys stay in server env; the browser never sees them. Account rows show the live buying power limit. Automation rules cannot send live orders.</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Live execution audit</h2><p class="card-sub">Every live attempt is recorded, including rejections.</p></div></div>
+        <div id="live-audits" class="table-wrap"><div class="empty">No live order attempts yet.</div></div>
       </div>
     </section>
 
@@ -536,7 +647,7 @@
             <div class="field"><label for="live-limit">Limit price (USD)</label><input id="live-limit" type="number" step="any" min="0" placeholder="Required"></div>
             <div class="field field-submit"><button id="live-submit-btn" class="btn btn-danger" type="submit" disabled>Submit live limit order</button></div>
           </form>
-          <div id="live-order-note" class="fine-print">Orders go to Public.com when configured. Keys stay in server env; the browser never sees them. Adapters were verified with mocked HTTP only, not against a funded account.</div>
+          <div id="live-order-note" class="fine-print">Orders go to Public.com when configured. Keys stay in server env; the browser never sees them. Offline tests use mocked HTTP. Run Test connection to record a credential check against the real account.</div>
         </div>
       </div>
       <div class="grid-2">

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -18,13 +19,24 @@ from ..db import Database
 from ..notify.telegram import TelegramNotifier
 from ..paper.trader import PaperTrader
 from ..risk.policy import RiskPolicy
-from ..utils import iso_utc, utc_now_ms
+from ..utils import iso_utc, json_dumps, new_id, utc_now_ms
 from . import automation, sniper, ticket
 from . import live as live_mod
+from .allocation import build_allocation_plan
 from .correlation import build_correlation_snapshot
 from .features import FEATURE_MIGRATIONS, MIGRATION_NOTE
+from .live_analysis import analyze_live_account
 from .providers import PublicDataError, PublicProviders
-from .universe import DEFAULT_WATCHLIST, UNDERLYING_BY_SYMBOL, get_instrument, normalize_crypto_symbol, parse_option_occ
+from .research_lab import run_research_lab
+from .universe import (
+    DEFAULT_WATCHLIST,
+    STOCK_BY_SYMBOL,
+    STOCK_SYMBOL_RE,
+    UNDERLYING_BY_SYMBOL,
+    get_instrument,
+    normalize_crypto_symbol,
+    parse_option_occ,
+)
 
 
 class ApiError(Exception):
@@ -78,6 +90,7 @@ class TerminalAPI:
         self.arm_state = arm_state or live_mod.LiveArmState()
         self.gateway = gateway if gateway is not None else live_mod.gateway_from_env()
         self._notifier_factory = notifier_factory or (lambda: TelegramNotifier(db))
+        self._live_snapshot: dict[str, Any] | None = None
         self._seed()
 
     # ------------------------------------------------------------------ seed/setup
@@ -202,6 +215,34 @@ class TerminalAPI:
             for r in rows
         ]
 
+    def _pulse_summary(self) -> dict[str, Any]:
+        """Compact lexicon-sentiment summary of stored public RSS news for the pulse panel."""
+        row = self.db.query(
+            "SELECT COUNT(*) AS n, AVG(sentiment) AS avg_sentiment, "
+            "COALESCE(SUM(CASE WHEN sentiment > 0.15 THEN 1 ELSE 0 END), 0) AS positive, "
+            "COALESCE(SUM(CASE WHEN sentiment < -0.15 THEN 1 ELSE 0 END), 0) AS negative "
+            "FROM news_articles"
+        ).iloc[0].to_dict()
+        total = int(row.get("n") or 0)
+        positive = int(row.get("positive") or 0)
+        negative = int(row.get("negative") or 0)
+        avg_sentiment = _num(row.get("avg_sentiment"))
+        sources = self._rows(
+            "SELECT source, COUNT(*) AS count FROM news_articles GROUP BY source ORDER BY count DESC, source ASC LIMIT 5"
+        )
+        label = "neutral"
+        if avg_sentiment is not None and avg_sentiment > 0.15:
+            label = "positive"
+        elif avg_sentiment is not None and avg_sentiment < -0.15:
+            label = "negative"
+        return {
+            "total": total, "positive": positive, "negative": negative,
+            "neutral": max(0, total - positive - negative),
+            "avg_sentiment": avg_sentiment, "label": label,
+            "sources": [{"source": r.get("source"), "count": int(r.get("count") or 0)} for r in sources],
+            "note": "Stored public RSS headlines scored with the local lexicon. Descriptive only.",
+        }
+
     def _latest_risk(self) -> dict[str, Any] | None:
         rows = self._rows(
             "SELECT ts, source, approved, halted, new_entries_allowed, reasons_json, checks_json "
@@ -219,6 +260,51 @@ class TerminalAPI:
             "reasons": _loads(row.get("reasons_json"), []),
             "checks": _loads(row.get("checks_json"), []),
         }
+
+    def _last_live_check(self, broker: str, environment: str | None = None) -> dict[str, Any] | None:
+        rows = self._rows(
+            "SELECT * FROM live_checks WHERE broker = ? ORDER BY ts DESC, check_id DESC LIMIT 5",
+            [str(broker or "")],
+        )
+        for row in rows:
+            if environment is not None and row.get("environment") not in (None, "", environment):
+                continue
+            summary = _loads(row.get("summary_json"), {})
+            return {
+                "checked_at": _iso(row.get("ts")),
+                "ok": bool(row.get("ok")),
+                "broker": row.get("broker"),
+                "environment": row.get("environment"),
+                "real_money": bool(row.get("real_money")),
+                "buying_power": _num(summary.get("buying_power")),
+                "cash": _num(summary.get("cash")),
+                "equity": _num(summary.get("equity")),
+                "options_trading_level": summary.get("options_trading_level"),
+                "error": row.get("error"),
+            }
+        return None
+
+    def _record_live_check(self, broker: str, environment: str | None, ok: bool, summary: dict[str, Any] | None, error: str | None = None) -> None:
+        safe_summary = {
+            "buying_power": (summary or {}).get("buying_power"),
+            "cash": (summary or {}).get("cash"),
+            "equity": (summary or {}).get("equity"),
+            "options_trading_level": (summary or {}).get("options_trading_level"),
+            "status": (summary or {}).get("status"),
+        }
+        try:
+            self.db.insert_rows(
+                "live_checks",
+                ["check_id", "ts", "broker", "ok", "environment", "real_money", "summary_json", "error"],
+                [{
+                    "check_id": new_id("livechk"), "ts": int(utc_now_ms()), "broker": str(broker or ""),
+                    "ok": bool(ok), "environment": str(environment or ""),
+                    "real_money": bool((summary or {}).get("real_money")),
+                    "summary_json": json_dumps(safe_summary), "error": str(error)[:300] if error else None,
+                }],
+            )
+        except Exception:  # noqa: BLE001 - keep the live response even if audit storage fails
+            pass
 
     def _readiness(self) -> dict[str, Any]:
         result = dict(self.gateway.readiness())
@@ -238,6 +324,11 @@ class TerminalAPI:
                 },
             }
         )
+        broker = str(result.get("broker") or "")
+        env = str(result.get("environment") or "")
+        last_check = self._last_live_check(broker, env)
+        result["credential_test"] = last_check
+        result["verified_with_credentials"] = bool(last_check and last_check.get("ok"))
         return result
 
     # ------------------------------------------------------------------ summary/read endpoints
@@ -266,7 +357,9 @@ class TerminalAPI:
             "safety": "Public market data. Paper execution is the default. Live broker orders are locked unless server env gates and an armed session allow them.",
             "write_access": access,
             "paper": paper,
-            "ticket": ticket.ticket_portfolio(self.db, order_limit=5, providers=self.providers),
+            "ticket": ticket.ticket_portfolio(
+                self.db, order_limit=5, providers=self.providers, protection_config=self.settings,
+            ),
             "latest_scan": scan,
             "sniper": {
                 "n_scans": int(counts.get("scans") or 0),
@@ -295,6 +388,7 @@ class TerminalAPI:
                 "halted": bool(paper.get("halted")) if paper.get("exists") else False,
             },
             "news": self._recent_news(limit=5),
+            "pulse": self._pulse_summary(),
             "watchlist": self.watchlist(),
             "live": readiness,
             "connections": {
@@ -324,9 +418,46 @@ class TerminalAPI:
         scope = (scope or "all").strip().lower()
         if scope not in {"all", "crypto", "stocks"}:
             raise ApiError(400, "asset_class must be all, crypto, or stocks")
+        watch_rows = self.watchlist()
         result = self.providers.quotes(scope)
-        watch = {(w["symbol"], w["asset_class"]) for w in self.watchlist()}
-        for quote in result.get("quotes") or []:
+        quotes = result.setdefault("quotes", [])
+        errors = result.setdefault("errors", [])
+        existing = {str(q.get("symbol") or "").upper() for q in quotes}
+        missing = []
+        for row in watch_rows:
+            cls = str(row.get("asset_class") or "").strip().lower()
+            sym = str(row.get("symbol") or "").strip().upper()
+            if not sym or sym in existing:
+                continue
+            if scope == "crypto" and cls != "crypto":
+                continue
+            if scope == "stocks" and cls not in {"stock", "etf"}:
+                continue
+            inst = get_instrument(sym, "crypto" if cls == "crypto" else (cls if cls in {"stock", "etf"} else "stock"))
+            if inst is None:
+                continue
+            missing.append((row, inst))
+        if missing:
+            with ThreadPoolExecutor(max_workers=min(6, max(1, len(missing)))) as pool:
+                futures = {
+                    pool.submit(self.providers.quote_for, inst.asset_class, inst.symbol): (row, inst)
+                    for row, inst in missing
+                }
+                for fut in as_completed(futures):
+                    row, inst = futures[fut]
+                    try:
+                        quote = dict(fut.result())
+                    except Exception as exc:  # noqa: BLE001 - report per-symbol error
+                        errors.append({"symbol": inst.symbol, "source": "watchlist", "error": str(exc)[:200]})
+                        continue
+                    quote["symbol"] = inst.symbol
+                    quote["asset_class"] = inst.asset_class
+                    if not quote.get("name") or str(quote.get("name")) == inst.symbol:
+                        quote["name"] = str(row.get("name") or inst.name)
+                    quotes.append(quote)
+                    existing.add(inst.symbol.upper())
+        watch = {(w["symbol"], w["asset_class"]) for w in watch_rows}
+        for quote in quotes:
             self._mark_watched(quote, watch)
         return result
 
@@ -459,9 +590,18 @@ class TerminalAPI:
         already = self.db.scalar("SELECT COUNT(*) FROM watchlist WHERE symbol = ? AND asset_class = ?", [inst.symbol, inst.asset_class])
         if int(existing) >= 50 and not already:
             raise ApiError(400, "watchlist limit reached (50 symbols)")
+        name = inst.name
+        if inst.asset_class in {"stock", "etf"} and inst.symbol not in STOCK_BY_SYMBOL:
+            try:
+                quote = self.providers.quote_for(inst.asset_class, inst.symbol)
+                qname = str(quote.get("name") or "").strip()
+                if qname and qname.upper() != inst.symbol:
+                    name = qname[:120]
+            except Exception:  # noqa: BLE001 - keep the symbol even if the name lookup fails
+                pass
         self.db.upsert_rows(
             "watchlist", ["symbol", "asset_class", "name", "added_at"],
-            [{"symbol": inst.symbol, "asset_class": inst.asset_class, "name": inst.name, "added_at": utc_now_ms()}],
+            [{"symbol": inst.symbol, "asset_class": inst.asset_class, "name": name, "added_at": utc_now_ms()}],
         )
         return {"watchlist": self.watchlist(), "added": {"symbol": inst.symbol, "asset_class": inst.asset_class}}
 
@@ -480,6 +620,49 @@ class TerminalAPI:
         snapshot = build_correlation_snapshot(self.providers, self.watchlist())
         snapshot["as_of"] = _iso(utc_now_ms())
         return snapshot
+
+    def venues(self) -> dict[str, Any]:
+        """Cross-venue crypto top-of-book comparison (OKX USDT vs Coinbase USD)."""
+        result = self.providers.venues()
+        result["as_of"] = _iso(utc_now_ms())
+        return result
+
+    def company(self, symbol: str) -> dict[str, Any]:
+        """SEC EDGAR company profile, recent filings, and key fundamentals for a US ticker."""
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            raise ApiError(400, "symbol is required")
+        inst = get_instrument(sym, "stock")
+        underlying = UNDERLYING_BY_SYMBOL.get(sym)
+        if (
+            inst is None or inst.asset_class not in {"stock", "etf"}
+            or not STOCK_SYMBOL_RE.fullmatch(sym)
+            or (underlying is not None and underlying.asset_class == "crypto_option")
+        ):
+            raise ApiError(400, "company insight supports US stock and ETF tickers only")
+        try:
+            result = self.providers.company_insight(sym)
+        except PublicDataError as exc:
+            raise ApiError(502, str(exc)) from exc
+        if isinstance(result.get("as_of"), int):
+            result["as_of"] = _iso(result["as_of"])
+        return result
+
+    def allocation(self) -> dict[str, Any]:
+        """Inverse-volatility target allocation plan for the watchlist."""
+        plan = build_allocation_plan(self.providers, self.watchlist())
+        plan["as_of"] = _iso(utc_now_ms())
+        return plan
+
+    def research_lab(self, symbol: str, asset_class: str = "crypto", timeframe: str = "1d") -> dict[str, Any]:
+        """RL Q-learning agent and small prediction model zoo on public candles."""
+        try:
+            result = run_research_lab(self.providers, symbol, asset_class, timeframe)
+        except PublicDataError as exc:
+            raise ApiError(502, str(exc)) from exc
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        return result
 
     def portfolio(self) -> dict[str, Any]:
         account_id = self.settings.paper_account_id
@@ -553,7 +736,9 @@ class TerminalAPI:
             e["ts"] = _iso(e.get("ts"))
         return {
             "paper": {**paper, **paper_extra},
-            "ticket": ticket.ticket_portfolio(self.db, order_limit=30, providers=self.providers),
+            "ticket": ticket.ticket_portfolio(
+                self.db, order_limit=30, providers=self.providers, protection_config=self.settings,
+            ),
             "risk": {
                 "policy": risk_policy.to_dict(),
                 "decisions": decisions,
@@ -616,6 +801,7 @@ class TerminalAPI:
             "strategy_rows": strategies,
             "anomalies": anomalies,
             "news": self._recent_news(limit=12),
+            "pulse": self._pulse_summary(),
             "latest_report": report,
             "migrations": list(FEATURE_MIGRATIONS),
             "migration_note": MIGRATION_NOTE,
@@ -706,7 +892,10 @@ class TerminalAPI:
 
     def ticket_cancel(self, body: dict[str, Any]) -> dict[str, Any]:
         try:
-            return ticket.cancel_ticket_order(self.db, str(body.get("order_id") or ""), providers=self.providers)
+            return ticket.cancel_ticket_order(
+                self.db, str(body.get("order_id") or ""), providers=self.providers,
+                protection_config=self.settings,
+            )
         except ValueError as exc:
             raise ApiError(400, str(exc)) from exc
 
@@ -717,6 +906,13 @@ class TerminalAPI:
             raise ApiError(400, str(exc)) from exc
         except PublicDataError as exc:
             raise ApiError(502, str(exc)) from exc
+
+    def ticket_sync(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Fill open resting ticket limits whose public quote is now marketable (paper only)."""
+        try:
+            return ticket.process_open_ticket_orders(self.settings, self.db, self.providers)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
 
     def run_paper_cycle(self) -> dict[str, Any]:
         trader = PaperTrader(self.settings, self.db, notifier=self._notifier())
@@ -764,12 +960,122 @@ class TerminalAPI:
         return {"live": self._readiness()}
 
     def live_test(self) -> dict[str, Any]:
+        broker = str(getattr(self.gateway, "broker", "") or "")
+        environment = str(getattr(self.gateway, "environment", "") or "")
         try:
-            return self.gateway.test_connection()
+            snapshot_fn = getattr(self.gateway, "account_snapshot", None) or self.gateway.test_connection
+            result = snapshot_fn()
         except live_mod.LiveTradingLocked as exc:
             raise ApiError(403, str(exc)) from exc
         except live_mod.LiveOrderError as exc:
+            self._record_live_check(broker, environment, False, None, str(exc))
             raise ApiError(502, str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            self._record_live_check(broker, environment, False, None, f"{type(exc).__name__}: {exc}")
+            raise ApiError(502, f"{type(exc).__name__}: {exc}") from exc
+        if not isinstance(result, dict):
+            raise ApiError(502, "unexpected live account response")
+        checked_ms = utc_now_ms()
+        self._live_snapshot = {"ts": checked_ms, "data": result}
+        self._record_live_check(broker or str(result.get("broker") or ""), environment or str(result.get("environment") or ""), True, result)
+        out = dict(result)
+        out["verified_with_credentials"] = True
+        out["checked_at"] = _iso(checked_ms)
+        return out
+
+    def live_overview(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Live account snapshot plus checks and affordability analysis for the Live view."""
+        readiness = self._readiness()
+        snapshot: dict[str, Any] | None = None
+        account_error: str | None = None
+        cached = False
+        if readiness.get("configured"):
+            now = int(utc_now_ms())
+            if not refresh and self._live_snapshot and now - int(self._live_snapshot.get("ts") or 0) < 30_000:
+                snapshot = self._live_snapshot.get("data")
+                cached = True
+            else:
+                try:
+                    snapshot_fn = getattr(self.gateway, "account_snapshot", None) or self.gateway.test_connection
+                    raw = snapshot_fn()
+                    if isinstance(raw, dict):
+                        snapshot = raw
+                        self._live_snapshot = {"ts": now, "data": snapshot}
+                        if snapshot.get("ok") is not False and not readiness.get("verified_with_credentials"):
+                            self._record_live_check(
+                                str(readiness.get("broker") or snapshot.get("broker") or ""),
+                                str(readiness.get("environment") or snapshot.get("environment") or ""),
+                                True, snapshot,
+                            )
+                            readiness = self._readiness()
+                    else:
+                        account_error = "unexpected live account response"
+                except live_mod.LiveTradingLocked as exc:
+                    account_error = str(exc)
+                except live_mod.LiveOrderError as exc:
+                    account_error = str(exc)
+                except Exception as exc:  # noqa: BLE001
+                    account_error = f"{type(exc).__name__}: {exc}"
+        else:
+            account_error = "; ".join(readiness.get("reasons") or ["live broker is not configured"])
+
+        scan_candidates: list[dict[str, Any]] = []
+        try:
+            scan = sniper.latest_scan(self.db, limit=25)
+            if scan:
+                scan_candidates = [c for c in scan.get("candidates") or [] if c.get("eligible")]
+        except Exception:  # noqa: BLE001 - analysis still works without a scan
+            scan_candidates = []
+
+        watch_rows = self.watchlist()[:30]
+        watch_quotes: list[dict[str, Any]] = []
+        if watch_rows:
+            def load_quote(row: dict[str, Any]) -> dict[str, Any] | None:
+                cls = str(row.get("asset_class") or "stock").strip().lower()
+                inst = get_instrument(str(row.get("symbol") or ""), "crypto" if cls == "crypto" else (cls if cls in {"stock", "etf"} else "stock"))
+                if inst is None:
+                    return None
+                quote = dict(self.providers.quote_for(inst.asset_class, inst.symbol))
+                quote["symbol"] = inst.symbol
+                quote["asset_class"] = inst.asset_class
+                if not quote.get("name") or str(quote.get("name")) == inst.symbol:
+                    quote["name"] = str(row.get("name") or inst.name)
+                return quote
+
+            with ThreadPoolExecutor(max_workers=min(6, max(1, len(watch_rows)))) as pool:
+                futures = [pool.submit(load_quote, row) for row in watch_rows]
+                for fut in as_completed(futures):
+                    try:
+                        q = fut.result()
+                    except Exception:  # noqa: BLE001 - skip unquoted symbol
+                        continue
+                    if q is not None:
+                        watch_quotes.append(q)
+
+        try:
+            cap = float(self.gateway.max_order_notional())
+        except Exception:  # noqa: BLE001
+            cap = live_mod.live_max_order_notional()
+        now_iso = _iso(utc_now_ms())
+        analysis = analyze_live_account(
+            snapshot,
+            readiness=readiness,
+            scan_candidates=scan_candidates,
+            watchlist_quotes=watch_quotes,
+            max_notional=cap,
+            account_error=account_error,
+            as_of=now_iso,
+        )
+        return {
+            "live": readiness,
+            "session": readiness,
+            "account": snapshot,
+            "account_error": account_error,
+            "account_cached": cached,
+            "analysis": analysis,
+            "audits": live_mod.recent_audits(self.db, limit=10),
+            "as_of": now_iso,
+        }
 
     def live_order(self, body: dict[str, Any]) -> dict[str, Any]:
         try:

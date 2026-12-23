@@ -8,6 +8,31 @@ from pathlib import Path
 
 DEFAULT_SYMBOLS: tuple[str, ...] = ("BTC/USDT", "ETH/USDT", "SOL/USDT")
 
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    text = str(raw).strip().lower()
+    if text in {"0", "false", "no", "off", "disabled", "disable"}:
+        return False
+    if text in {"1", "true", "yes", "on", "enabled", "enable"}:
+        return True
+    return default
+
+
+def _env_float(name: str, default: float, *, low: float, high: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return default
+    if value != value:  # NaN
+        return default
+    return max(low, min(high, value))
+
 # Public RSS feeds checked during development. Each feed is fetched independently;
 # one failing feed does not stop the others.
 DEFAULT_NEWS_FEEDS: tuple[tuple[str, str], ...] = (
@@ -61,6 +86,12 @@ class Settings:
     max_bar_age_seconds: float = 5400.0
     min_trade_notional: float = 5.0
     admin_token: str = ""  # DESK_ADMIN_TOKEN gates terminal write endpoints; never stored in DuckDB
+    # Sim-ticket protections. Set DESK_TICKET_PROTECTIONS=off to disable all three guards.
+    # Zero values turn one guard off: cooldown minutes, losing closes per day, daily loss percent.
+    ticket_protections_enabled: bool = True
+    ticket_cooldown_minutes: float = 60.0
+    ticket_max_losing_closes_per_day: int = 3
+    ticket_daily_loss_pct: float = 0.02
 
     @property
     def db_path(self) -> Path:
@@ -85,6 +116,7 @@ class Settings:
         report_dir = Path(os.environ.get("DESK_REPORT_DIR", str(base.report_dir)))
         symbols_raw = os.environ.get("DESK_SYMBOLS", "")
         symbols = tuple(s.strip().upper() for s in symbols_raw.split(",") if s.strip()) or base.symbols
+        daily_loss_pct = _env_float("DESK_TICKET_DAILY_LOSS_PCT", base.ticket_daily_loss_pct * 100.0, low=0.0, high=100.0) / 100.0
         return replace(
             base,
             data_dir=data_dir,
@@ -96,4 +128,10 @@ class Settings:
             history_days=int(os.environ.get("DESK_HISTORY_DAYS", str(base.history_days))),
             funding_days=int(os.environ.get("DESK_FUNDING_DAYS", str(base.funding_days))),
             admin_token=os.environ.get("DESK_ADMIN_TOKEN", base.admin_token).strip(),
+            ticket_protections_enabled=_env_bool("DESK_TICKET_PROTECTIONS", base.ticket_protections_enabled),
+            ticket_cooldown_minutes=_env_float("DESK_TICKET_COOLDOWN_MINUTES", base.ticket_cooldown_minutes, low=0.0, high=1440.0),
+            ticket_max_losing_closes_per_day=int(_env_float(
+                "DESK_TICKET_MAX_LOSING_CLOSES_PER_DAY", float(base.ticket_max_losing_closes_per_day), low=0.0, high=100.0,
+            )),
+            ticket_daily_loss_pct=daily_loss_pct,
         )

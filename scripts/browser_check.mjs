@@ -6,6 +6,9 @@
  *   3. Admin token wrong/reject then real-token/write flow
  *   4. Any-ticker search, arbitrary options underlying, OCC option routing
  *   5. Ticket topline equity/cash/exposure, close position, cancel open order
+ *   6. SPCX watchlist quote, dynamic ticker/name search, explicit and broad Sniper scans
+ *   7. Live view KPIs ($20 account, LEVEL_3), analysis and SPCX affordability, prefill, credential test
+ *   8. Automation broad symbol hints
  *
  * Uses only Node built-ins, headless Chrome/Edge DevTools Protocol, and a local Python
  * server backed by tests/terminal_fakes.py. No network calls and no npm install needed.
@@ -722,6 +725,297 @@ async function runChecks(cdp, sessionId, baseUrl, token) {
   );
   assert(cancelledUi.openOrders === 0, 'cancelled order still counted as open');
   console.log('PASS ticket close position and cancel resting order from UI');
+
+  // New panels: cross-venue check, SEC insight, allocation planner, research lab, ticket journal/export/sync.
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="markets"]').click(); return true; })()`);
+  await evaluate(`(() => {
+    const search = document.querySelector('#market-search');
+    if (search) { search.value = ''; search.dispatchEvent(new Event('input', { bubbles: true })); }
+    const btn = document.querySelector('#quote-scope [data-scope="all"]');
+    if (btn) btn.click();
+    return true;
+  })()`);
+  const marketsNew = await waitFor(
+    'markets venues and AAPL quote row',
+    `(() => {
+      const venues = document.querySelector('#venues');
+      const rows = document.querySelectorAll('#venues tbody tr').length;
+      const aapl = document.querySelector('#quotes-body tr[data-quote-symbol="AAPL"]');
+      return { view: TP.state.view, rows, venuesText: venues ? venues.innerText : '', hasAapl: !!aapl };
+    })()`,
+    (v) => v && v.view === 'markets' && v.rows > 0 && v.hasAapl && /coinbase/i.test(v.venuesText),
+    20000,
+  );
+  assert(marketsNew.rows > 0, 'cross-venue table did not render');
+  await evaluate(`(() => { document.querySelector('#quotes-body tr[data-quote-symbol="AAPL"]').click(); return true; })()`);
+  await waitFor(
+    'AAPL stock chart selected',
+    `(() => ({ sym: TP.state.markets.chartSymbol, cls: TP.state.markets.chartClass, disabled: (document.querySelector('#chart-company-btn') || {}).disabled }))()`,
+    (v) => v && v.sym === 'AAPL' && v.cls === 'stock' && v.disabled === false,
+    20000,
+  );
+  await evaluate(`(() => { document.querySelector('#chart-company-btn').click(); return true; })()`);
+  const insight = await waitFor(
+    'SEC company insight render',
+    `(() => { const el = document.querySelector('#company-insight'); return { hidden: el ? el.hidden : true, text: el ? el.innerText : '' }; })()`,
+    (v) => v && !v.hidden && /AAPL Corp/.test(v.text) && /10-Q/.test(v.text) && /Revenues/.test(v.text),
+    20000,
+  );
+  assert(/SEC filings/i.test(insight.text), 'company insight filings table missing');
+  console.log('PASS markets cross-venue table and SEC company insight render');
+
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="risk"]').click(); return true; })()`);
+  const riskNew = await waitFor(
+    'allocation planner settled',
+    `(() => {
+      const badge = document.querySelector('#risk-alloc-badge');
+      const box = document.querySelector('#risk-alloc');
+      return { view: TP.state.view, badge: badge ? badge.textContent : '', text: box ? box.innerText : '' };
+    })()`,
+    (v) => v && v.view === 'risk' && v.badge && v.badge !== 'LOADING' && v.text.length > 0,
+    20000,
+  );
+  assert(['PLAN READY', 'NO SYMBOLS'].includes(riskNew.badge), `unexpected allocation badge: ${riskNew.badge}`);
+  console.log(`PASS allocation planner card renders (${riskNew.badge})`);
+
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="research"]').click(); return true; })()`);
+  await waitFor(
+    'research view loaded',
+    `(() => ({ view: TP.state.view, hasBtn: !!document.querySelector('#lab-run-btn'), pulse: (document.querySelector('#research-pulse') || {}).innerText || '' }))()`,
+    (v) => v && v.view === 'research' && v.hasBtn && v.pulse.length > 0,
+    20000,
+  );
+  await evaluate(`(() => { document.querySelector('#lab-run-btn').click(); return true; })()`);
+  await waitFor(
+    'research lab results render',
+    `(() => { const out = document.querySelector('#lab-out'); const meta = document.querySelector('#lab-meta'); return { text: out ? out.innerText : '', meta: meta ? meta.innerText : '' }; })()`,
+    (v) => v && /Prediction model zoo/i.test(v.text) && /Q-learning/i.test(v.text) && /boosted_stumps/.test(v.text) && /holdout/i.test(v.meta),
+    30000,
+  );
+  console.log('PASS research lab runs Q-learning and model zoo in UI');
+
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="portfolio"]').click(); return true; })()`);
+  await waitFor(
+    'ticket journal and protections render',
+    `(() => {
+      const ev = document.querySelector('#pf-ticket-events');
+      const pr = document.querySelector('#pf-ticket-protections');
+      return { view: TP.state.view, events: ev ? ev.innerText : '', prot: pr ? pr.innerText : '' };
+    })()`,
+    (v) => v && v.view === 'portfolio' && /FILLED/.test(v.events) && /CANCELLED/.test(v.events) && /Protections/i.test(v.prot),
+    20000,
+  );
+  await evaluate(`(() => { document.querySelector('#pf-ticket-export-btn').click(); return true; })()`);
+  await waitFor(
+    'CSV export toast',
+    `(() => (document.querySelector('#toast') || {}).innerText || '')()`,
+    (v) => /exported/i.test(v),
+    10000,
+  );
+  await evaluate(`(() => { document.querySelector('#pf-ticket-sync-btn').click(); return true; })()`);
+  await waitFor(
+    'ticket sync toast',
+    `(() => (document.querySelector('#toast') || {}).innerText || '')()`,
+    (v) => /No open resting limit orders/i.test(v),
+    10000,
+  );
+  const protViews = await evaluate(`(() => {
+    const tk = TP.state.portfolio.ticket;
+    const old = tk.protections;
+    tk.protections = { enabled: false, buy_blocked: false, symbols: {} };
+    TP.renderPortfolio();
+    const offText = (document.querySelector('#pf-ticket-protections') || {}).innerText || '';
+    tk.protections = { enabled: true, buy_blocked: false, symbols: {}, cooldown_minutes: 15, max_losing_closes_per_day: 4, daily_loss_limit_pct: 0.03, daily_loss_limit_usd: 3000 };
+    TP.renderPortfolio();
+    const tunedText = (document.querySelector('#pf-ticket-protections') || {}).innerText || '';
+    tk.protections = old;
+    TP.renderPortfolio();
+    return { offText, tunedText };
+  })()`);
+  assert(/Protections OFF \(server setting\)/i.test(protViews.offText), `protections disabled chip missing: ${protViews.offText}`);
+  assert(/15-min cooldown/i.test(protViews.tunedText) && /4 losing closes/i.test(protViews.tunedText) && /3% day/i.test(protViews.tunedText), `tuned protections chip missing: ${protViews.tunedText}`);
+  console.log('PASS ticket order journal, protections (on, off, tuned), CSV export, and order sync UI');
+
+  // ---------------------------------------------------------------- 6. SPCX quote, search, and broad scans
+  await evaluate(`(async () => {
+    await TP.api('/api/terminal/watchlist', { method: 'POST', body: { symbol: 'SPCX', asset_class: 'stock' } });
+    document.querySelector('.nav-item[data-view="overview"]').click();
+    return true;
+  })()`);
+  const spcxTile = await waitFor(
+    'SPCX watchlist quote on Overview',
+    `(() => {
+      const tile = document.querySelector('#ov-watch .heat-tile[data-market-symbol="SPCX"]');
+      if (!tile) return null;
+      return {
+        text: tile.innerText,
+        price: (tile.querySelector('.heat-price') || {}).innerText || '',
+        cls: (tile.querySelector('.chip') || {}).innerText || '',
+      };
+    })()`,
+    (v) => v && v.price && !/No quote/i.test(v.price) && /\b100\.00\b/.test(v.price) && /Space Exploration/i.test(v.text) && /stock/i.test(v.cls),
+    20000,
+  );
+  assert(!/No quote/i.test(spcxTile.text), 'SPCX watchlist tile has no quote');
+  console.log(`PASS SPCX watchlist quote shows on Overview (${spcxTile.price.trim()})`);
+
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="options"]').click(); return true; })()`);
+  await waitFor(
+    'options view loaded',
+    `(() => ({ view: TP.state.view, hasInput: !!document.querySelector('#options-underlying') }))()`,
+    (v) => v && v.view === 'options' && v.hasInput,
+    15000,
+  );
+  await evaluate(`(() => {
+    const el = document.querySelector('#options-underlying');
+    el.value = 'space';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  const optSuggest = await waitFor(
+    'dynamic option underlying search suggestion',
+    `(() => {
+      const list = document.querySelector('#options-underlying-list');
+      return { view: TP.state.view, vals: list ? Array.from(list.querySelectorAll('option')).map((o) => o.value) : [] };
+    })()`,
+    (v) => v && v.view === 'options' && v.vals.includes('SPCX'),
+    15000,
+  );
+  assert(optSuggest.vals.includes('SPCX'), 'SPCX missing from option underlying suggestions');
+  const spcxScan = await evaluate(`(async () => {
+    const res = await TP.api('/api/terminal/sniper/scan', { method: 'POST', body: {
+      asset_class: 'stocks', symbols: 'SPCX', filters: { min_score: 0, allow_short: false },
+    } });
+    const syms = [...(res.candidates || []), ...(res.rejected || [])].map((c) => c.symbol);
+    return { n: res.n_scanned, has: syms.includes('SPCX') };
+  })()`);
+  assert(spcxScan.n === 1 && spcxScan.has, `explicit SPCX Sniper scan failed: ${JSON.stringify(spcxScan)}`);
+  const broadScan = await evaluate(`(async () => {
+    const res = await TP.api('/api/terminal/sniper/scan', { method: 'POST', body: {
+      asset_class: 'stocks', filters: { min_score: 0, allow_short: false },
+    } });
+    const syms = [...(res.candidates || []), ...(res.rejected || [])].map((c) => c.symbol);
+    return { n: res.n_scanned, hasSpcx: syms.includes('SPCX'), hasAmd: syms.includes('AMD') };
+  })()`);
+  assert(broadScan.n > 9 && broadScan.hasSpcx && broadScan.hasAmd, `broad Sniper universe failed: ${JSON.stringify(broadScan)}`);
+  console.log('PASS SPCX is searchable and Sniper scans both explicit SPCX and the broad stock universe');
+
+  // ---------------------------------------------------------------- 7. Live view
+  const liveNav = await evaluate(`(() => {
+    const nav = document.querySelector('#nav-live');
+    return { exists: !!nav, hidden: !nav || nav.hidden, text: nav ? nav.innerText : '' };
+  })()`);
+  assert(liveNav.exists && !liveNav.hidden, 'Live nav item is hidden with an unlocked gateway');
+  await evaluate(`(() => { document.querySelector('#nav-live').click(); return true; })()`);
+  const liveView = await waitFor(
+    'Live view account analysis',
+    `(() => {
+      const o = TP.state.live.overview || {};
+      const kpis = document.querySelector('#live-kpis');
+      const checks = document.querySelector('#live-analysis-checks');
+      const opps = document.querySelector('#live-analysis-opps');
+      const spcxRow = Array.from(document.querySelectorAll('#live-analysis-opps tbody tr')).find((tr) => /SPCX/.test(tr.innerText));
+      return {
+        view: TP.state.view,
+        hasAcct: !!o.account,
+        kpis: kpis ? kpis.innerText : '',
+        checks: checks ? checks.innerText : '',
+        oppsText: opps ? opps.innerText : '',
+        rows: document.querySelectorAll('#live-analysis-opps tbody tr').length,
+        spcx: spcxRow ? spcxRow.innerText : '',
+        submitDisabled: (document.querySelector('#lv-submit-btn') || {}).disabled,
+        notes: (document.querySelector('#live-analysis-notes') || {}).innerText || '',
+        badge: (document.querySelector('#live-analysis-badge') || {}).innerText || '',
+      };
+    })()`,
+    (v) => v && v.view === 'live' && v.hasAcct && /\$20\.00/.test(v.kpis) && /LEVEL_3/.test(v.kpis) && /Buying power/i.test(v.checks) && /Order ceiling/i.test(v.checks) && /Options permission/i.test(v.checks) && v.rows > 0 && v.spcx,
+    25000,
+  );
+  assert(/LEVEL_3/.test(liveView.kpis) && /\$20\.00/.test(liveView.kpis), 'live KPIs missing $20.00 or LEVEL_3');
+  assert(/TOO BIG/i.test(liveView.spcx), `SPCX should be TOO BIG for a $20 account: ${liveView.spcx}`);
+  assert(/Order ceiling/i.test(liveView.checks) && /Automation/i.test(liveView.checks), 'live analysis checks missing');
+  assert(/0\.20/.test(liveView.notes), 'live analysis option premium note missing');
+  assert(liveView.submitDisabled === true, 'live order submit must stay disabled before arming');
+  console.log(`PASS Live view shows $20.00 / LEVEL_3 account analysis with SPCX flagged TOO BIG (${liveView.rows} rows)`);
+
+  await evaluate(`(() => {
+    const row = Array.from(document.querySelectorAll('#live-analysis-opps tbody tr')).find((tr) => /SPCX/.test(tr.innerText));
+    row.querySelector('[data-live-prefill]').click();
+    return true;
+  })()`);
+  const prefilled = await evaluate(`(() => ({
+    symbol: (document.querySelector('#lv-symbol') || {}).value,
+    limit: (document.querySelector('#lv-limit') || {}).value,
+    asset: (document.querySelector('#lv-asset') || {}).value,
+  }))()`);
+  assert(prefilled.symbol === 'SPCX' && Number(prefilled.limit) > 0 && prefilled.asset === 'stock', `live prefill failed: ${JSON.stringify(prefilled)}`);
+  console.log('PASS Live opportunity row prefills the guarded limit ticket');
+
+  await evaluate(`(() => { document.querySelector('#lv-test-btn').click(); return true; })()`);
+  const verified = await waitFor(
+    'Live credential verification',
+    `(() => {
+      const o = TP.state.live.overview || {};
+      const lv = o.live || {};
+      const res = document.querySelector('#lv-test-result');
+      const box = document.querySelector('#live-session-box');
+      return {
+        verified: !!lv.verified_with_credentials,
+        checkedAt: lv.credential_test ? lv.credential_test.checked_at : '',
+        result: res ? res.innerText : '',
+        box: box ? box.innerText : '',
+      };
+    })()`,
+    (v) => v && v.verified && v.checkedAt && /connection OK/i.test(v.result) && /\$20\.00/.test(v.result) && /LEVEL_3/.test(v.result) && /Verified/i.test(v.box),
+    25000,
+  );
+  assert(/\$20\.00/.test(verified.result) && /LEVEL_3/.test(verified.result), 'credential test result missing account fields');
+  console.log('PASS Test connection records verified credentials on the Live view');
+
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="connections"]').click(); return true; })()`);
+  const connCred = await waitFor(
+    'Connections verified credential label',
+    `(() => { const el = document.querySelector('#conn-live'); return { view: TP.state.view, text: el ? el.innerText : '' }; })()`,
+    (v) => v && v.view === 'connections' && /Verified/i.test(v.text) && !/mock tests only/i.test(v.text),
+    20000,
+  );
+  assert(!/mock tests only/i.test(connCred.text), 'Connections still shows the stale mock-tests-only label');
+  console.log('PASS Connections shows Verified instead of the stale mock-tests-only label');
+  const featureRows = await evaluate(`(() => {
+    const table = document.querySelector('#conn-migrations');
+    const text = table ? table.innerText : '';
+    const rows = Array.from(document.querySelectorAll('#conn-migrations tbody tr'));
+    const thin = {};
+    for (const name of ['worldmonitor', 'TradeMaster', 'Stock-Prediction-Models', 'QuantDinger']) {
+      const row = rows.find((tr) => tr.innerText.includes(name));
+      thin[name] = row ? row.innerText : '';
+    }
+    return { text, thin };
+  })()`);
+  for (const [name, row] of Object.entries(featureRows.thin)) {
+    assert(/adapted scope only/i.test(row), `${name} row missing adapted-scope label: ${row}`);
+    assert(/not full parity/i.test(row), `${name} row missing stated limits: ${row}`);
+  }
+  console.log('PASS feature table marks the four thin adaptations as adapted scope only');
+
+  // ---------------------------------------------------------------- 8. Automation broad symbol hints
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="automation"]').click(); return true; })()`);
+  const autoHints = await waitFor(
+    'Automation broad symbol hints',
+    `(() => {
+      const list = document.querySelector('#rule-symbols-list');
+      const view = document.querySelector('#view-automation');
+      return {
+        view: TP.state.view,
+        vals: list ? Array.from(list.querySelectorAll('option')).map((o) => o.value) : [],
+        text: view ? view.innerText : '',
+      };
+    })()`,
+    (v) => v && v.view === 'automation' && v.vals.includes('SPCX') && v.vals.includes('AMD') && /broad default universe/i.test(v.text),
+    20000,
+  );
+  assert(autoHints.vals.includes('SPCX'), 'Automation symbols datalist missing watchlist SPCX');
+  console.log('PASS Automation form lists broad option/stock symbols including watchlist SPCX');
 
   assert(exceptions.length === 0, `uncaught browser exceptions: ${exceptions.slice(0, 3).join(' | ')}`);
   console.log('PASS no uncaught browser exceptions');

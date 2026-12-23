@@ -51,6 +51,7 @@ def run_paper_loop(
     included_ml = bool(getattr(settings, "include_ml", False))
     log(f"paper loop: symbols={', '.join(symbols_tuple)} refresh={refresh_days}d interval={interval}s ml={bool(included_ml)}")
     remaining = max_runs if max_runs and max_runs > 0 else None
+    ticket_providers = None
     try:
         while remaining is None or remaining > 0:
             if not skip_fetch:
@@ -76,6 +77,22 @@ def run_paper_loop(
                 log(f"paper loop step failed: {type(exc).__name__}: {exc}")
             finally:
                 trader.close()
+
+            # Auto-fill resting sim-ticket limits when public quotes cross their limits.
+            try:
+                from .terminal import ticket as ticket_mod
+                from .terminal.providers import PublicProviders
+
+                if ticket_providers is None:
+                    ticket_providers = PublicProviders()
+                sync = ticket_mod.process_open_ticket_orders(settings, db, ticket_providers)
+                if sync.get("filled"):
+                    log(
+                        f"paper loop ticket sync: {len(sync['filled'])} resting limit order(s) filled "
+                        f"({sync.get('still_open', 0)} still open)"
+                    )
+            except Exception as exc:  # noqa: BLE001 - ticket sync must not stop the loop
+                log(f"paper loop ticket sync warning: {type(exc).__name__}: {exc}")
 
             # Keep the dashboard report current even when the daily scheduler is off.
             try:

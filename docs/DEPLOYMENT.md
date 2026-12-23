@@ -16,8 +16,9 @@ Public.com (real money) and keeps Alpaca as an optional alternative. It stays lo
 `PUBLIC_API_SECRET` (optional `PUBLIC_ACCOUNT_ID`) or Alpaca keys are set, plus
 `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS`; the operator then uses **Unlock live trading**,
 ticks the real-money confirmation box, and types the arm phrase. Every real-money order needs a
-second confirmation. Both adapters were mock-tested only and are not verified against funded
-accounts. Optional Telegram variables are `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+second confirmation. The Public.com adapter has been verified against the live account with
+read-only snapshots and connection tests; the Alpaca adapter is mock-tested only. Optional
+Telegram variables are `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 
 ## 1. Build and run locally
 
@@ -65,6 +66,10 @@ Environment variables:
 | `ALPACA_ENV` | `paper` | `paper` or `live` when the Alpaca gateway is selected. |
 | `DESK_LIVE_TRADING` | unset | Must be `I_UNDERSTAND_REAL_ORDERS` to unlock live order submission. |
 | `DESK_LIVE_MAX_NOTIONAL` | `5000` | Server-side USD notional cap for one live order (options use 100x; clamped to 10 through 10,000,000). |
+| `DESK_TICKET_PROTECTIONS` | `1` (on) | Set `0`, `off`, or `false` to disable all sim-ticket buy protections (cooldown, losing-close lock, daily loss lock). |
+| `DESK_TICKET_COOLDOWN_MINUTES` | `60` | Per-symbol sim-ticket buy cooldown after a losing sell fill; `0` disables it (0 to 1440). |
+| `DESK_TICKET_MAX_LOSING_CLOSES_PER_DAY` | `3` | Sim-ticket losing-close lock on new buys until the next UTC day; `0` disables it (0 to 100). |
+| `DESK_TICKET_DAILY_LOSS_PCT` | `2` | Sim-ticket daily realized-loss lock as a percent of starting ticket cash; `0` disables it (0 to 100). |
 | `DESK_EXCHANGE` | `okx` | Public market venue. |
 | `DESK_SYMBOLS` | `BTC/USDT,ETH/USDT,SOL/USDT` | Research universe. |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | unset | Optional; without them alerts are local dry-run rows. |
@@ -174,17 +179,21 @@ The paper loop regenerates the daily report each cycle, so `/report` has the cur
 - Set `DESK_ADMIN_TOKEN` so `/api/terminal/*` writes need `X-Desk-Token`; without it, writes
   from behind NPM are rejected. `/api/terminal/ticket/preview` is allowed without write access.
   `/api/status` still rejects write methods with `405`.
-- Paper orders and the simulated ticket exist only in DuckDB. Automation rules can place
-  simulated ticket orders only through `paper_ticket` on Sniper rules, under the rule's stored
-  grade, per-order USD, per-run, and per-rule per-day caps, the shared server ceiling (20 orders
-  and $5,000 all-in per UTC day), the valid-spread and fresh-quote policy, and the ticket's own
+- Paper orders and the simulated ticket exist only in DuckDB. Ticket protections (per-symbol
+  cooldown after a losing close, losing-close lock, daily loss lock) default on but are
+  configurable with `DESK_TICKET_PROTECTIONS`, `DESK_TICKET_COOLDOWN_MINUTES`,
+  `DESK_TICKET_MAX_LOSING_CLOSES_PER_DAY`, and `DESK_TICKET_DAILY_LOSS_PCT`. Set the main switch
+  off or set a threshold to `0` to turn that guard off. Automation rules can place simulated
+  ticket orders only through `paper_ticket` on Sniper rules, under the rule's stored grade,
+  per-order USD, per-run, and per-rule per-day caps, the shared server ceiling (20 orders and
+  $5,000 all-in per UTC day), the valid-spread and fresh-quote policy, and the ticket's own
   checks. Automation rules never send live orders.
 - The live gateway (Public.com by default, Alpaca optional) is off unless the broker keys and
   `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS` are set, the operator ticks the real-money
   confirmation box and arms the session with the exact phrase, and every real-money order gets a
   second confirmation. It is limit-only, capped by `DESK_LIVE_MAX_NOTIONAL`, and every armed
-  attempt (including rejections) is audited. Public.com orders use real money. Both adapters are
-  mock-tested only and not verified against funded accounts. Leave those variables unset for
-  paper-only operation. Keys stay in server env; the browser never receives keys, tokens, or
-  account ids.
+  attempt (including rejections) is audited. Public.com orders use real money. The Public.com
+  adapter is verified against the live account with read-only snapshots and connection tests;
+  the Alpaca adapter is mock-tested only. Leave those variables unset for paper-only operation.
+  Keys stay in server env; the browser never receives keys, tokens, or account ids.
 - Optional Telegram sends notifications only when both Telegram variables are set.

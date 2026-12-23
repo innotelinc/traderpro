@@ -68,8 +68,17 @@ class FakePublicTransport:
                     {"type": "CASH", "value": "2500.00"},
                     {"type": "EQUITY", "value": "7500.00"},
                 ],
-                "positions": [],
-                "orders": [],
+                "positions": [
+                    {
+                        "instrument": {"symbol": "AAPL", "name": "Apple Inc.", "type": "EQUITY"},
+                        "quantity": "2",
+                        "currentValue": "400.00",
+                        "lastPrice": "200.00",
+                        "percentOfPortfolio": "4.00",
+                        "costBasis": {"totalCost": "380.00", "gainValue": "20.00"},
+                    },
+                ],
+                "orders": [{"orderId": "open-1"}],
             }
         if method == "POST" and path == "/userapigateway/trading/acct-broker/order":
             assert payload is not None and UUID_RE.fullmatch(str(payload.get("orderId") or ""))
@@ -144,6 +153,12 @@ def test_public_gateway_auth_accounts_connection_and_order_payloads(db):
     assert connected["equity"] == pytest.approx(10000.0)
     assert connected["options_trading_level"] == "LEVEL_2"
     assert connected["account_type"] == "BROKERAGE"
+    assert connected["positions"] == [{
+        "symbol": "AAPL", "name": "Apple Inc.", "type": "EQUITY", "asset_class": "stock",
+        "quantity": 2.0, "current_value": 400.0, "last_price": 200.0,
+        "percent_of_portfolio": 4.0, "cost_basis": 380.0, "unrealized_gain": 20.0,
+    }]
+    assert connected["open_orders"] == 1 and connected["positions_value"] == pytest.approx(400.0)
     assert "acct-broker" not in repr(connected)
     assert "token-1" not in repr(connected) and SECRET not in repr(connected)
     assert len(transport.auth_calls) == 1
@@ -364,7 +379,20 @@ def test_public_live_web_flow_arm_confirm_order_test_disarm(tmp_path, db):
         conns = json.loads(body)
         assert conns["live"]["broker"] == "public" and conns["live"]["submit_unlocked"] is True
         assert conns["live"]["armed"] is False and conns["live"]["real_money"] is True
+        assert conns["live"]["verified_with_credentials"] is False
         assert SECRET not in body
+
+        # First Live view load reads the real account and records credential verification once.
+        code, body = _request(base, "/api/terminal/live/overview?refresh=1")
+        assert code == 200
+        first_live = json.loads(body)
+        assert first_live["live"]["verified_with_credentials"] is True
+        assert first_live["live"]["credential_test"]["ok"] is True
+        assert first_live["live"]["credential_test"]["checked_at"]
+        assert first_live["account"]["buying_power"] == pytest.approx(5000.0)
+        assert first_live["account"]["positions"][0]["symbol"] == "AAPL"
+        assert any(c["key"] == "credentials" and c["status"] == "ok" for c in first_live["analysis"]["checks"])
+        assert SECRET not in body and "token-" not in body and "acct-broker" not in body
 
         code, body = _request(base, "/api/terminal/live/arm", "POST", {"phrase": live.LIVE_ARM_PHRASE}, AUTH)
         assert code == 400 and "real-money confirmation" in body
@@ -405,11 +433,26 @@ def test_public_live_web_flow_arm_confirm_order_test_disarm(tmp_path, db):
         tested = json.loads(body)
         assert tested["ok"] is True and tested["broker"] == "public" and tested["real_money"] is True
         assert tested["buying_power"] == pytest.approx(5000.0) and tested["cash"] == pytest.approx(2500.0)
+        assert tested["verified_with_credentials"] is True and tested["checked_at"]
+        assert tested["positions"][0]["symbol"] == "AAPL"
+        assert SECRET not in body and "token-" not in body and "acct-broker" not in body
+
+        code, body = _request(base, "/api/terminal/live/overview?refresh=1")
+        assert code == 200
+        overview = json.loads(body)
+        assert overview["live"]["verified_with_credentials"] is True
+        assert overview["live"]["credential_test"]["ok"] is True
+        assert overview["account"]["buying_power"] == pytest.approx(5000.0)
+        assert overview["analysis"]["basis"]["effective_order_ceiling"] == pytest.approx(5000.0)
+        assert any(c["key"] == "credentials" and c["status"] == "ok" for c in overview["analysis"]["checks"])
+        assert overview["audits"] and overview["audits"][0]["broker"] == "public"
         assert SECRET not in body and "token-" not in body and "acct-broker" not in body
 
         code, body = _request(base, "/api/terminal/connections")
         conns = json.loads(body)
         assert conns["live"]["armed"] is True
+        assert conns["live"]["verified_with_credentials"] is True
+        assert conns["live"]["credential_test"]["checked_at"]
         statuses = [a["status"] for a in conns["execution_audits"]]
         assert len(statuses) == 3 and statuses.count("submitted") == 2 and statuses.count("rejected") == 1
         assert all(a["broker"] == "public" for a in conns["execution_audits"])

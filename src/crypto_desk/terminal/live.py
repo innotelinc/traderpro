@@ -10,7 +10,8 @@ Safety gates (all required before any order can leave the server):
    also need the explicit real-money confirmation checkbox on unlock and on every order.
 Orders are limit-only, audited in DuckDB, and never created by automation rules.
 
-Both adapters were tested with mocked HTTP only. They are not verified against funded accounts.
+Offline tests use mocked HTTP. A successful read-only connection test in the terminal is stored in
+DuckDB and marks that broker as verified with credentials; it never stores keys or tokens.
 """
 
 from __future__ import annotations
@@ -463,6 +464,12 @@ class AlpacaGateway:
             },
         }
 
+    def account_snapshot(self) -> dict[str, Any]:
+        snapshot = self.test_connection()
+        snapshot.setdefault("positions", [])
+        snapshot.setdefault("open_orders", 0)
+        return snapshot
+
     def test_connection(self) -> dict[str, Any]:
         """Read-only account check. Does not require the trading gate, only configured keys."""
         headers = self._headers()
@@ -751,8 +758,60 @@ class PublicComGateway:
             },
         }
 
-    def test_connection(self) -> dict[str, Any]:
-        """Read-only account check. Needs configured keys, not the trading gate."""
+    @staticmethod
+    def _portfolio_positions(portfolio: dict[str, Any]) -> tuple[list[dict[str, Any]], float, int]:
+        """Normalize Public.com portfolio positions into a small display-safe list."""
+        rows = portfolio.get("positions") if isinstance(portfolio.get("positions"), list) else []
+        out: list[dict[str, Any]] = []
+        total_value = 0.0
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            instrument = row.get("instrument") if isinstance(row.get("instrument"), dict) else {}
+            symbol = str(instrument.get("symbol") or row.get("symbol") or "").strip().upper()
+            if not symbol:
+                continue
+            raw_type = str(instrument.get("type") or row.get("type") or "").strip().upper()
+            asset_class = {"EQUITY": "stock", "ETF": "etf", "OPTION": "option", "CRYPTO": "crypto"}.get(raw_type, raw_type.lower() or "stock")
+            qty = _num(row.get("quantity"))
+            value = _num(row.get("currentValue") if row.get("currentValue") is not None else row.get("value"))
+            last_raw = row.get("lastPrice")
+            if isinstance(last_raw, dict):
+                last_raw = last_raw.get("lastPrice") or last_raw.get("price")
+            last_price = _num(last_raw)
+            if value is None and qty is not None and last_price is not None:
+                value = qty * last_price
+            if value is not None:
+                total_value += value
+            cost_raw = row.get("costBasis")
+            cost_basis = None
+            if isinstance(cost_raw, dict):
+                cost_basis = _num(cost_raw.get("totalCost"))
+            else:
+                cost_basis = _num(cost_raw)
+            gain_raw = row.get("unrealizedGain")
+            if gain_raw is None and isinstance(cost_raw, dict):
+                gain_raw = cost_raw.get("gainValue")
+            pct_raw = row.get("percentOfPortfolio")
+            if pct_raw is None:
+                pct_raw = row.get("portfolioPercentage")
+            out.append({
+                "symbol": symbol,
+                "name": str(instrument.get("name") or symbol)[:120],
+                "type": raw_type or asset_class.upper(),
+                "asset_class": asset_class,
+                "quantity": qty,
+                "current_value": value,
+                "last_price": last_price,
+                "percent_of_portfolio": _num(pct_raw),
+                "cost_basis": cost_basis,
+                "unrealized_gain": _num(gain_raw),
+            })
+        orders = portfolio.get("orders") if isinstance(portfolio.get("orders"), list) else []
+        return out, round(total_value, 6), len(orders)
+
+    def account_snapshot(self) -> dict[str, Any]:
+        """Read-only account snapshot. Needs configured keys, not the trading gate."""
         self._assert_configured()
         account_id, meta = self._resolve_account(need_meta=True)
         path = f"/userapigateway/trading/{urllib.parse.quote(account_id, safe='')}/portfolio/v2"
@@ -781,6 +840,16 @@ class PublicComGateway:
             or buying_power_raw.get("buyingPower")
             or buying_power_raw.get("cashOnlyBuyingPower")
         )
+        positions, positions_value, open_orders = self._portfolio_positions(portfolio)
+        portfolio_value = _num(portfolio.get("totalAccountValue"))
+        if has_equity:
+            equity_value: float | None = total_equity
+        elif portfolio_value is not None:
+            equity_value = portfolio_value
+        elif cash is not None:
+            equity_value = cash + (positions_value if positions else 0.0)
+        else:
+            equity_value = None
         return {
             "ok": True,
             "broker": "public",
@@ -792,11 +861,21 @@ class PublicComGateway:
             "account_type": portfolio.get("accountType") or (meta or {}).get("accountType"),
             "buying_power": buying_power,
             "cash": cash,
-            "equity": total_equity if has_equity else None,
+            "equity": equity_value,
+            "cash_only_buying_power": _num(buying_power_raw.get("cashOnlyBuyingPower")),
+            "options_buying_power": _num(buying_power_raw.get("optionsBuyingPower")),
+            "day_trade_buying_power": _num(buying_power_raw.get("dayTradeBuyingPower")),
             "options_trading_level": (meta or {}).get("optionsLevel"),
             "brokerage_account_type": (meta or {}).get("brokerageAccountType"),
             "trade_permissions": (meta or {}).get("tradePermissions"),
+            "positions": positions,
+            "positions_value": positions_value if positions else 0.0,
+            "open_orders": open_orders,
         }
+
+    def test_connection(self) -> dict[str, Any]:
+        """Read-only account check used by the connection test button."""
+        return self.account_snapshot()
 
 
 def gateway_from_env(env: Any = None) -> Any:

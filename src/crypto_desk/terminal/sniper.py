@@ -17,11 +17,14 @@ from ..db import Database
 from ..utils import json_dumps, new_id, utc_now_ms
 from .indicators import compute_indicators
 from .universe import (
+    CRYPTO_INSTRUMENTS,
     Instrument,
+    STOCK_INSTRUMENTS,
     STOCK_SYMBOL_RE,
     UNDERLYING_BY_SYMBOL,
     get_instrument,
     instruments_for_scan,
+    liquid_stock_instruments,
     normalize_crypto_symbol,
     option_underlyings_for_scan,
 )
@@ -55,6 +58,10 @@ CANDIDATE_COLUMNS = [
 ]
 VALID_SCOPES = {"all", "crypto", "stocks", "options"}
 VALID_TIMEFRAMES = {"auto", "15m", "1h", "4h", "1d"}
+STOCK_SCAN_LIMIT = 40
+ALL_STOCK_SCAN_LIMIT = 24
+OPTION_SCAN_LIMIT = 20
+MAX_UNIVERSE_LIMIT = 120
 
 
 def _num(value: Any, default: float | None = None) -> float | None:
@@ -579,6 +586,90 @@ def _grade_counts(candidates: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
+def _watchlist_instruments(db: Database, classes: tuple[str, ...] = ("stock", "etf")) -> list[Instrument]:
+    try:
+        frame = db.query("SELECT symbol, asset_class, name FROM watchlist ORDER BY added_at ASC, symbol ASC")
+    except Exception:  # noqa: BLE001 - watchlist is optional for scanners
+        return []
+    out: list[Instrument] = []
+    for row in frame.to_dict(orient="records") if not frame.empty else []:
+        cls = str(row.get("asset_class") or "").strip().lower()
+        if cls not in classes:
+            continue
+        sym = str(row.get("symbol") or "").strip().upper()
+        inst = get_instrument(sym, cls)
+        if inst is None:
+            continue
+        out.append(Instrument(inst.symbol, inst.asset_class, str(row.get("name") or inst.name), inst.provider_symbol, inst.exchange))
+    return out
+
+
+def _default_stock_universe(providers: Any, db: Database, limit: int) -> list[Instrument]:
+    """Watchlist + core names + dynamic top US movers + liquid fallback (deduplicated)."""
+    watch = _watchlist_instruments(db)
+    cap = max(int(limit), len(watch))
+    ordered: list[Instrument] = []
+    seen: set[str] = set()
+
+    def add(inst: Instrument) -> None:
+        sym = str(inst.symbol or "").upper()
+        if not sym or sym in seen or len(ordered) >= cap:
+            return
+        seen.add(sym)
+        ordered.append(inst)
+
+    for inst in watch:
+        add(inst)
+    top: list[Instrument] = []
+    top_fn = getattr(providers, "top_stock_universe", None)
+    if callable(top_fn):
+        try:
+            top = list(top_fn(limit=limit) or [])
+        except Exception:  # noqa: BLE001 - fall back to the static liquid list
+            top = []
+    if not top:
+        top = liquid_stock_instruments()
+    for group in (STOCK_INSTRUMENTS, top, liquid_stock_instruments()):
+        for inst in group:
+            if len(ordered) >= cap:
+                break
+            add(inst)
+    return ordered
+
+
+def _default_option_universe(scope: str, db: Database, providers: Any = None) -> list[Instrument]:
+    """Option underlyings: crypto pairs, watchlist, top US movers, and preset stock/ETF names."""
+    base = option_underlyings_for_scan(scope)
+    if scope != "options":
+        return base
+    crypto = [i for i in base if i.asset_class == "crypto_option"]
+    preset = option_underlyings_for_scan("stocks")
+    watch_opts = [
+        Instrument(w.symbol, "stock_option", f"{w.name} options", w.symbol, "marketdata.app")
+        for w in _watchlist_instruments(db)
+    ]
+    top_opts: list[Instrument] = []
+    top_fn = getattr(providers, "top_stock_universe", None)
+    if callable(top_fn):
+        try:
+            top = list(top_fn(limit=12) or [])
+        except Exception:  # noqa: BLE001 - fall back to the static presets
+            top = []
+        for inst in top:
+            if inst.asset_class in {"stock", "etf"}:
+                top_opts.append(Instrument(inst.symbol, "stock_option", f"{inst.name} options", inst.provider_symbol or inst.symbol, "marketdata.app"))
+    merged: list[Instrument] = []
+    seen: set[str] = set()
+    for inst in (*crypto, *watch_opts, *top_opts, *preset):
+        if inst.symbol in seen:
+            continue
+        seen.add(inst.symbol)
+        merged.append(inst)
+        if len(merged) >= OPTION_SCAN_LIMIT:
+            break
+    return merged
+
+
 def _resolve_symbols(scope: str, raw_symbols: Any) -> tuple[list[Instrument], list[dict[str, Any]]]:
     if raw_symbols in (None, "", []):
         return instruments_for_scan(scope), []
@@ -633,6 +724,10 @@ def run_sniper_scan(
             raw_filters[key] = body[key]
     filters = normalize_filters(raw_filters)
     symbols = body.get("symbols")
+    raw_limit = _num(body.get("universe_limit"), None)
+    universe_limit = None
+    if raw_limit is not None:
+        universe_limit = int(max(5, min(MAX_UNIVERSE_LIMIT, raw_limit)))
 
     scan_id = new_id("scan")
     started_ms = utc_now_ms()
@@ -642,13 +737,22 @@ def run_sniper_scan(
 
     spot_instruments: list[Instrument] = []
     if scope in {"all", "crypto", "stocks"}:
-        spot_instruments, sym_errors = _resolve_symbols(scope, symbols)
-        errors.extend(sym_errors)
+        if symbols in (None, "", []) and scope in {"all", "stocks"}:
+            limit = universe_limit or (STOCK_SCAN_LIMIT if scope == "stocks" else ALL_STOCK_SCAN_LIMIT)
+            spot_instruments = _default_stock_universe(providers, db, limit)
+            if scope == "all":
+                spot_instruments = list(CRYPTO_INSTRUMENTS) + spot_instruments
+        else:
+            spot_instruments, sym_errors = _resolve_symbols(scope, symbols)
+            errors.extend(sym_errors)
 
     option_instruments: list[Instrument] = []
     if scope in {"all", "options"}:
         option_symbols = symbols if symbols not in (None, "", []) else None
-        option_instruments = option_underlyings_for_scan("options" if scope == "options" else "all", option_symbols)
+        if option_symbols is None:
+            option_instruments = _default_option_universe(scope, db, providers)
+        else:
+            option_instruments = option_underlyings_for_scan("options" if scope == "options" else "all", option_symbols)
 
     need_crypto = any(i.asset_class == "crypto" for i in spot_instruments) or any(
         i.asset_class == "crypto_option" for i in option_instruments

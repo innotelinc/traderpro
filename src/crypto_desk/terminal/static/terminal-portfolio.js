@@ -156,6 +156,54 @@
         orders.map((o) => '<tr><td class="nowrap">' + esc(fmtTs(o.ts)) + '</td><td><strong>' + esc(o.symbol) + '</strong></td><td>' + sideBadge(o.side) + '</td><td>' + esc(String(o.order_type || '').toUpperCase()) + '</td><td>' + statusBadge(o.status) + '</td><td class="num">' + esc(fmtQty(o.quantity)) + '</td><td class="num">' + (o.limit_price === null || o.limit_price === undefined ? '—' : esc(fmtPrice(o.limit_price))) + '</td><td class="num">' + (o.fill_price === null || o.fill_price === undefined ? '—' : esc(fmtPrice(o.fill_price))) + '</td><td class="num">' + esc(fmtMoney(o.notional)) + '</td><td class="num">' + esc(fmtMoney(o.fee, 4)) + '</td><td class="num ' + (num(o.realized_pnl) > 0 ? 'pos' : num(o.realized_pnl) < 0 ? 'neg' : '') + '">' + esc(fmtMoney(o.realized_pnl, 2, true)) + '</td><td class="ticket-action-cell">' + (o.status === 'open' ? '<button class="btn btn-ghost btn-sm" type="button" data-ticket-cancel="' + esc(o.order_id) + '">Cancel</button>' : '—') + '</td></tr>').join('') +
         '</tbody></table>';
     }
+
+    const protEl = $('#pf-ticket-protections');
+    if (protEl) {
+      const prot = tk.protections || {};
+      const chips = [];
+      if (prot.buy_blocked) {
+        chips.push('<span class="chip chip-red">NEW BUYS PAUSED: ' + esc(prot.block_reason || 'ticket protection active') + '</span>');
+      }
+      Object.values(prot.symbols || {}).forEach((p) => {
+        if (p && p.cooldown_until && Number(p.cooldown_until) > Date.now()) {
+          chips.push('<span class="chip chip-paper">' + esc(p.symbol) + ' cooldown until ' + esc(fmtTs(p.cooldown_until)) + '</span>');
+        }
+      });
+      if (prot.enabled === false) {
+        chips.push('<span class="chip chip-muted">Protections OFF (server setting)</span>');
+      } else {
+        const rules = [];
+        if (Number(prot.cooldown_minutes) > 0) rules.push(esc(prot.cooldown_minutes) + '-min cooldown after a losing close');
+        if (Number(prot.max_losing_closes_per_day) > 0) rules.push('pause after ' + esc(prot.max_losing_closes_per_day) + ' losing closes');
+        if (Number(prot.daily_loss_limit_pct) > 0) {
+          rules.push('or -' + esc(Math.round(Number(prot.daily_loss_limit_pct) * 100)) + '% day (limit ' + esc(fmtMoney(prot.daily_loss_limit_usd)) + ')');
+        }
+        chips.push('<span class="chip chip-muted">' + (rules.length ? 'Protections: ' + rules.join(' · ') : 'Protections ON (all guards at zero)') + '</span>');
+      }
+      protEl.innerHTML = '<div class="chips">' + chips.join('') + '</div>';
+    }
+
+    const eventsEl = $('#pf-ticket-events');
+    if (eventsEl) {
+      const events = tk.events || [];
+      if (!events.length) {
+        eventsEl.innerHTML = emptyRow(5, 'No ticket events yet.');
+      } else {
+        eventsEl.innerHTML = '<table class="data-table"><thead><tr><th>When</th><th>Symbol</th><th>Event</th><th>Order</th><th>Detail</th></tr></thead><tbody>' +
+          events.slice(0, 12).map((e) => {
+            const det = e.detail || {};
+            const parts = [];
+            if (det.side) parts.push(String(det.side).toUpperCase());
+            if (det.fill_price !== undefined && det.fill_price !== null) parts.push('fill ' + fmtPrice(det.fill_price));
+            if (det.limit_price !== undefined && det.limit_price !== null) parts.push('limit ' + fmtPrice(det.limit_price));
+            if (det.realized_pnl !== undefined && det.realized_pnl !== null && num(det.realized_pnl) !== 0) parts.push('PnL ' + fmtMoney(det.realized_pnl, 2, true));
+            if (det.reason) parts.push(String(det.reason));
+            if (det.by) parts.push('by ' + String(det.by));
+            const badgeCls = e.event_type === 'filled' ? 'badge-ok' : e.event_type === 'cancelled' ? 'badge-warn' : 'badge-info';
+            return '<tr><td class="nowrap">' + esc(fmtTs(e.ts)) + '</td><td><strong>' + esc(e.symbol || '—') + '</strong></td><td><span class="badge ' + badgeCls + '">' + esc(String(e.event_type || '').toUpperCase()) + '</span></td><td class="contract-cell" title="' + esc(e.order_id || '') + '">' + esc(e.order_id || '—') + '</td><td class="wrap">' + esc(parts.join(' · ') || '—') + '</td></tr>';
+          }).join('') + '</tbody></table>';
+      }
+    }
   }
 
   // ================================================================ order ticket
@@ -171,7 +219,7 @@
     const help = $('#ticket-help');
     if (help) {
       help.textContent = type === 'limit'
-        ? 'A marketable limit fills at the public top of book (capped at your limit) plus costs. A resting limit is recorded open and does not auto-fill in this build.'
+        ? 'A marketable limit fills at the public top of book (capped at your limit) plus costs. A resting limit is recorded open and fills when Sync open orders or the paper loop sees a quote through your limit.'
         : 'Market orders fill at the public ask (buy) or bid (sell) plus the configured cost model.';
     }
   }
@@ -304,7 +352,50 @@
     });
   }
 
+  function csvCell(value) {
+    if (value === null || value === undefined) return '';
+    const text = String(value);
+    return /[",\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  }
+
+  function exportTicketOrdersCsv() {
+    const tk = (state.portfolio && state.portfolio.ticket) || {};
+    const orders = tk.orders || [];
+    if (!orders.length) { toast('No ticket orders to export.', 'err'); return; }
+    const cols = ['order_id', 'ts', 'symbol', 'asset_class', 'side', 'order_type', 'quantity', 'limit_price', 'status', 'fill_price', 'fee', 'slippage_cost', 'notional', 'realized_pnl', 'mode', 'broker'];
+    const lines = [cols.join(',')].concat(orders.map((o) => cols.map((c) => {
+      if (c === 'ts') return csvCell(o.ts ? new Date(Number(o.ts)).toISOString() : '');
+      return csvCell(o[c]);
+    }).join(',')));
+    const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    a.href = url;
+    a.download = 'traderpro-ticket-orders-' + stamp + '.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('Exported ' + orders.length + ' ticket order(s) to CSV.', 'ok');
+  }
+
   function bindPortfolioEvents() {
+    const syncBtn = $('#pf-ticket-sync-btn');
+    if (syncBtn) syncBtn.addEventListener('click', async () => {
+      await withBusy(syncBtn, 'Syncing…', async () => {
+        try {
+          const res = await api('/api/terminal/ticket/sync', { method: 'POST', body: {} });
+          const note = $('#pf-ticket-sync-note');
+          if (note) note.textContent = res.message || '';
+          toast(res.message || 'Order sync complete.', 'ok');
+          await loadPortfolio();
+          TP.reloadSummary().catch(() => {});
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    });
+    const exportBtn = $('#pf-ticket-export-btn');
+    if (exportBtn) exportBtn.addEventListener('click', exportTicketOrdersCsv);
     const cycleBtn = $('#pf-paper-cycle-btn');
     if (cycleBtn) cycleBtn.addEventListener('click', () => paperCycleFromPortfolio(cycleBtn));
     const form = $('#ticket-form');

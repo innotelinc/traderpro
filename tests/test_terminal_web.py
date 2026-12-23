@@ -89,7 +89,17 @@ def test_writes_with_token_ticket_and_sniper_scan(terminal_server):
     base, db = terminal_server
     code, _, body = _request(base, "/api/terminal/watchlist", "POST", {"symbol": "AAPL", "asset_class": "stock"}, AUTH)
     assert code == 200 and any(w["symbol"] == "AAPL" for w in json.loads(body)["watchlist"])
+    code, _, body = _request(base, "/api/terminal/watchlist", "POST", {"symbol": "SPCX", "asset_class": "stock"}, AUTH)
+    assert code == 200 and any(w["symbol"] == "SPCX" for w in json.loads(body)["watchlist"])
+    code, _, body = _request(base, "/api/terminal/quotes?asset_class=all")
+    assert code == 200
+    quotes = {q["symbol"]: q for q in json.loads(body)["quotes"]}
+    assert "SPCX" in quotes and quotes["SPCX"]["watched"] is True
+    assert quotes["SPCX"]["price"] == 100.0 and quotes["SPCX"]["asset_class"] == "stock"
+    code, _, body = _request(base, "/api/terminal/quotes?asset_class=crypto")
+    assert code == 200 and all(q["asset_class"] == "crypto" for q in json.loads(body)["quotes"])
     code, _, body = _request(base, "/api/terminal/watchlist?symbol=AAPL&asset_class=stock", "DELETE", None, AUTH)
+    code, _, body = _request(base, "/api/terminal/watchlist?symbol=SPCX&asset_class=stock", "DELETE", None, AUTH)
     assert code == 200 and json.loads(body)["removed"] is True
 
     payload = {"asset_class": "crypto", "symbol": "BTC/USDT", "side": "buy", "order_type": "market", "quantity": 0.25}
@@ -349,8 +359,84 @@ def test_live_api_locked_with_no_environment_gates(terminal_server, monkeypatch)
     assert conns["live"]["broker"] == "public"
     assert conns["live"]["submit_unlocked"] is False and conns["live"]["armed"] is False
     assert conns["live"]["verified_with_credentials"] is False
+    assert conns["live"]["credential_test"] is None
     assert conns["live"]["real_money"] is False
+
+    code, _, body = _request(base, "/api/terminal/live/overview")
+    assert code == 200
+    live_overview = json.loads(body)
+    assert live_overview["account"] is None and live_overview["account_error"]
+    assert live_overview["analysis"]["opportunities"] == []
+    assert any(c["key"] == "account" and c["status"] == "blocked" for c in live_overview["analysis"]["checks"])
+    assert any(c["key"] == "gate" and c["status"] == "blocked" for c in live_overview["analysis"]["checks"])
+    assert "token-" not in body
+
+    code, _, body = _request(base, "/api/terminal/options/underlyings")
+    assert code == 200
+    underlyings = json.loads(body)["underlyings"]
+    assert len(underlyings) >= 13
+    assert any(u["symbol"] == "AAPL" and u["asset_class"] == "stock_option" for u in underlyings)
+    assert any(u["symbol"] == "IWM" and u["asset_class"] == "stock_option" for u in underlyings)
     assert len(conns["migrations"]) == 14
     assert conns["migrations"][-1]["repo"] == "innotelinc/cashflow"
     assert "Public.com" in conns["migrations"][-1]["migrated"]
     assert conns["execution_audits"] == []
+
+
+def test_venues_company_allocation_lab_and_ticket_sync(terminal_server):
+    base, _ = terminal_server
+    code, _, body = _request(base, "/api/terminal/venues")
+    assert code == 200
+    venues = json.loads(body)
+    assert venues["venues"] == ["okx", "coinbase"]
+    assert venues["rows"] and venues["rows"][0]["okx"] and venues["rows"][0]["coinbase"]
+    assert "not advice" in venues["note"]
+
+    code, _, body = _request(base, "/api/terminal/company?symbol=AAPL")
+    assert code == 200
+    company = json.loads(body)
+    assert company["available"] is True and company["filings"] and company["fundamentals"]
+    code, _, body = _request(base, "/api/terminal/company?symbol=SPY")
+    assert code == 200 and json.loads(body)["available"] is False
+    code, _, body = _request(base, "/api/terminal/company?symbol=BTC/USDT")
+    assert code == 400
+
+    code, _, body = _request(base, "/api/terminal/allocation")
+    assert code == 200
+    alloc = json.loads(body)
+    assert "rows" in alloc and "cash_weight" in alloc and "not advice" in alloc["notes"]
+    assert alloc["max_weight"] == pytest.approx(0.25)
+
+    code, _, body = _request(base, "/api/terminal/research/lab?symbol=BTC/USDT&asset_class=crypto&timeframe=1h")
+    assert code == 200
+    lab = json.loads(body)
+    assert [m["name"] for m in lab["models"]] == ["constant_baseline", "logistic_regression", "mlp_1hidden", "boosted_stumps"]
+    assert lab["rl"]["holdout_bars"] == lab["test_rows"]
+    code, _, body = _request(base, "/api/terminal/research/lab?symbol=BTC/USDT&asset_class=crypto&timeframe=2h")
+    assert code == 400
+    code, _, body = _request(base, "/api/terminal/research/lab?symbol=AAPL&asset_class=stock&timeframe=4h")
+    assert code == 200 and json.loads(body)["timeframe"] == "1d"
+    code, _, body = _request(base, "/api/terminal/research/lab?symbol=BTC/USDT&asset_class=stock&timeframe=1d")
+    assert code == 400 and "invalid US ticker" in body
+
+    code, _, body = _request(base, "/api/terminal/research")
+    assert code == 200
+    research = json.loads(body)
+    assert {"total", "positive", "neutral", "negative", "sources"} <= set(research["pulse"].keys())
+
+    code, _, body = _request(base, "/api/terminal/ticket/order", "POST", {
+        "asset_class": "stock", "symbol": "AAPL", "side": "buy", "order_type": "limit", "quantity": 1, "limit_price": 50.0,
+    }, AUTH)
+    assert code == 200 and json.loads(body)["status"] == "open"
+    code, _, _ = _request(base, "/api/terminal/ticket/sync", "POST", {})
+    assert code == 403
+    code, _, body = _request(base, "/api/terminal/ticket/sync", "POST", {}, AUTH)
+    assert code == 200
+    sync = json.loads(body)
+    assert sync["checked"] == 1 and sync["filled"] == [] and sync["still_open"] == 1
+    assert "checked 1 open order" in sync["message"]
+    code, _, body = _request(base, "/api/terminal/portfolio")
+    book = json.loads(body)["ticket"]
+    assert book["open_orders"] == 1
+    assert any(e["event_type"] == "submitted" for e in book["events"])
+    assert book["protections"]["enabled"] is True

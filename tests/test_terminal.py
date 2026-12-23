@@ -8,11 +8,16 @@ from dataclasses import replace
 import pytest
 
 from crypto_desk.config import Settings
-from crypto_desk.terminal import automation, live, sniper, ticket
+from crypto_desk.terminal import automation, live, live_analysis, providers as providers_mod, sniper, ticket
 from crypto_desk.terminal.indicators import compute_indicators
 from crypto_desk.terminal.options import summarize_crypto_chain, summarize_stock_chain, summarize_yahoo_stock_chain
 from crypto_desk.terminal.providers import PublicDataError, PublicProviders
-from crypto_desk.terminal.universe import CRYPTO_INSTRUMENTS, parse_option_occ
+from crypto_desk.terminal.universe import (
+    CRYPTO_INSTRUMENTS,
+    STOCK_OPTION_UNDERLYINGS,
+    option_underlyings_for_scan,
+    parse_option_occ,
+)
 from crypto_desk.utils import utc_now_ms
 from terminal_fakes import FakeProviders, bars, quote
 
@@ -90,7 +95,10 @@ def test_sniper_all_scope_persists_spot_and_option_underlyings(settings, db):
         "asset_class": "all", "filters": {"min_score": 0, "allow_short": False},
     })
     assert result["status"] == "ok", result.get("errors")
-    assert result["n_scanned"] == len(CRYPTO_INSTRUMENTS) + 9 + 5
+    expected_options = len(option_underlyings_for_scan("all"))
+    assert expected_options == 2 + len(STOCK_OPTION_UNDERLYINGS)
+    # 8 crypto pairs + 24 broad stock/ETF names (the default all-scope limit) + all 14 option underlyings.
+    assert result["n_scanned"] == len(CRYPTO_INSTRUMENTS) + sniper.ALL_STOCK_SCAN_LIMIT + expected_options
     dupes = db.query(
         "SELECT symbol, asset_class, COUNT(*) AS n FROM sniper_candidates WHERE scan_id = ? "
         "GROUP BY symbol, asset_class HAVING COUNT(*) > 1",
@@ -104,6 +112,7 @@ def test_sniper_all_scope_persists_spot_and_option_underlyings(settings, db):
     latest = sniper.latest_scan(db)
     assert latest is not None and latest["scan_id"] == result["scan_id"]
     assert latest["n_analyzed"] == result["n_scanned"]
+    assert "SPCX|stock" in latest["universe"] and "AMD|stock" in latest["universe"]
 
 
 def test_crypto_option_chain_reads_okx_stk_field():
@@ -776,3 +785,340 @@ def test_live_gateway_locked_until_gates_and_arm(db):
     assert gateway._normalize_symbol("btc/usd", "crypto") == ("BTC/USD", "crypto", "gtc")
     with pytest.raises(ValueError):
         gateway._normalize_symbol("AAPL270115C00005000", "stock")
+
+
+class _MoverProviders(FakeProviders):
+    """Fake provider whose public prices can be moved between calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.crypto_px = 100.0
+        self.stock_px = 100.0
+
+    def crypto_quote(self, symbol: str) -> dict:
+        return quote(self._crypto_symbol(symbol), price=self.crypto_px, cls="crypto")
+
+    def stock_quote(self, symbol: str) -> dict:
+        sym = str(symbol or "").upper()
+        cls = "etf" if sym in {"SPY", "QQQ"} else "stock"
+        return quote(sym, price=self.stock_px, cls=cls)
+
+
+def _volatile_bars(amp: float, drift: float = 0.0005, n: int = 110) -> list[dict]:
+    out: list[dict] = []
+    ts0 = 1_700_000_000_000
+    price = 100.0
+    for i in range(n):
+        step = amp if i % 2 == 0 else -amp
+        close = price * (1.0 + drift + step)
+        out.append({
+            "ts": ts0 + i * DAY_MS, "open": price, "high": max(price, close) * 1.002,
+            "low": min(price, close) * 0.998, "close": close, "volume": 1000.0, "quote_volume": close * 1000.0,
+        })
+        price = close
+    return out
+
+
+class _VolatileProviders(FakeProviders):
+    def crypto_candles(self, symbol: str, timeframe: str = "1h") -> list[dict]:
+        amps = {"BTC/USDT": 0.005, "ETH/USDT": 0.03, "SOL/USDT": 0.015}
+        self.candle_calls.append((str(symbol), str(timeframe)))
+        return _volatile_bars(amps.get(self._crypto_symbol(symbol), 0.02))
+
+    def stock_candles(self, symbol: str, timeframe: str = "1d") -> list[dict]:
+        return _volatile_bars(0.012)
+
+
+def test_ticket_protections_cooldown_and_loss_streak(settings, db, monkeypatch):
+    fixed = (utc_now_ms() // DAY_MS) * DAY_MS + 12 * 3_600_000
+    monkeypatch.setattr(ticket, "utc_now_ms", lambda: fixed)
+    providers = _MoverProviders()
+    ticket.ensure_ticket_account(db)
+    buy = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "crypto", "symbol": "BTC/USDT", "side": "buy", "order_type": "market", "quantity": 1,
+    })
+    assert buy["status"] == "filled"
+    providers.crypto_px = 90.0
+    loss = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "crypto", "symbol": "BTC/USDT", "side": "sell", "order_type": "market", "quantity": 1,
+    })
+    assert loss["order"]["realized_pnl"] < 0
+
+    prot = ticket.ticket_protections(db)
+    assert prot["enabled"] is True and prot["buy_blocked"] is False
+    info = prot["symbols"]["BTC/USDT"]
+    assert info["losing_closes_24h"] == 1
+    assert info["cooldown_until"] == fixed + ticket.PROTECTION_COOLDOWN_MS
+    blocked = ticket.preview_ticket(db, providers, settings, {
+        "asset_class": "crypto", "symbol": "BTC/USDT", "side": "buy", "order_type": "market", "quantity": 0.01,
+    })
+    assert blocked["ok"] is False
+    check = next(c for c in blocked["checks"] if c["name"] == "protection")
+    assert check["passed"] is False and "cooldown" in check["detail"]
+    with pytest.raises(ValueError, match="cooldown"):
+        ticket.submit_ticket_order(settings, db, providers, {
+            "asset_class": "crypto", "symbol": "BTC/USDT", "side": "buy", "order_type": "market", "quantity": 0.01,
+        })
+    sell_check = ticket.preview_ticket(db, providers, settings, {
+        "asset_class": "crypto", "symbol": "BTC/USDT", "side": "sell", "order_type": "market", "quantity": 0.01,
+    })
+    assert not any(c["name"] == "protection" for c in sell_check["checks"])
+    later = ticket.ticket_protections(db, now_ms=fixed + ticket.PROTECTION_COOLDOWN_MS + 1000)
+    assert later["symbols"]["BTC/USDT"]["cooldown_until"] is None
+
+    for sym in ("ETH/USDT", "SOL/USDT"):
+        providers.crypto_px = 100.0
+        assert ticket.submit_ticket_order(settings, db, providers, {
+            "asset_class": "crypto", "symbol": sym, "side": "buy", "order_type": "market", "quantity": 1,
+        })["status"] == "filled"
+        providers.crypto_px = 90.0
+        assert ticket.submit_ticket_order(settings, db, providers, {
+            "asset_class": "crypto", "symbol": sym, "side": "sell", "order_type": "market", "quantity": 1,
+        })["order"]["realized_pnl"] < 0
+
+    streak = ticket.ticket_protections(db)
+    assert streak["losing_closes_today"] == 3 and streak["buy_blocked"] is True
+    assert "loss-streak" in (streak["block_reason"] or "")
+    aapl = ticket.preview_ticket(db, providers, settings, {
+        "asset_class": "stock", "symbol": "AAPL", "side": "buy", "order_type": "market", "quantity": 0.1,
+    })
+    protection_check = next(c for c in aapl["checks"] if c["name"] == "protection")
+    assert protection_check["passed"] is False and "loss-streak" in protection_check["detail"]
+    next_day = ticket.ticket_protections(db, now_ms=fixed + DAY_MS)
+    assert next_day["buy_blocked"] is False and next_day["losing_closes_today"] == 0
+
+
+def test_ticket_daily_loss_limit_pauses_buys(settings, db, monkeypatch):
+    fixed = (utc_now_ms() // DAY_MS) * DAY_MS + 12 * 3_600_000
+    monkeypatch.setattr(ticket, "utc_now_ms", lambda: fixed)
+    providers = _MoverProviders()
+    ticket.ensure_ticket_account(db)
+    buy = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "crypto", "symbol": "BTC/USDT", "side": "buy", "order_type": "market", "quantity": 200,
+    })
+    assert buy["status"] == "filled"
+    providers.crypto_px = 45.0
+    sell = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "crypto", "symbol": "BTC/USDT", "side": "sell", "order_type": "market", "quantity": 200,
+    })
+    assert sell["order"]["realized_pnl"] < -2000
+    prot = ticket.ticket_protections(db)
+    assert prot["buy_blocked"] is True and "daily loss limit" in (prot["block_reason"] or "")
+    assert prot["block_until"] == fixed - (fixed % DAY_MS) + DAY_MS
+    preview = ticket.preview_ticket(db, providers, settings, {
+        "asset_class": "crypto", "symbol": "ETH/USDT", "side": "buy", "order_type": "market", "quantity": 0.1,
+    })
+    assert preview["ok"] is False
+    assert next(c for c in preview["checks"] if c["name"] == "protection")["passed"] is False
+    assert ticket.ticket_protections(db, now_ms=fixed + DAY_MS)["buy_blocked"] is False
+
+
+def test_resting_limit_autofills_on_sync_and_records_events(settings, db, monkeypatch):
+    fixed = (utc_now_ms() // DAY_MS) * DAY_MS + 12 * 3_600_000
+    monkeypatch.setattr(ticket, "utc_now_ms", lambda: fixed)
+    providers = _MoverProviders()
+    ticket.ensure_ticket_account(db)
+    rest = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "stock", "symbol": "AAPL", "side": "buy", "order_type": "limit", "quantity": 1, "limit_price": 95.0,
+    })
+    assert rest["status"] == "open"
+    events = ticket.ticket_events(db)
+    assert len(events) == 1 and events[0]["event_type"] == "submitted"
+    assert events[0]["order_id"] == rest["order"]["order_id"]
+    first = ticket.process_open_ticket_orders(settings, db, providers, now_ms=fixed)
+    assert first["checked"] == 1 and first["filled"] == [] and first["still_open"] == 1
+
+    providers.stock_px = 90.0
+    sync = ticket.process_open_ticket_orders(settings, db, providers, now_ms=fixed + 1000)
+    assert sync["checked"] == 1 and len(sync["filled"]) == 1 and sync["still_open"] == 0
+    filled = sync["filled"][0]
+    assert filled["status"] == "filled" and filled["fill_price"] <= 95.0 + 1e-9
+    book = ticket.ticket_portfolio(db, providers=providers)
+    assert book["open_orders"] == 0 and book["positions"][0]["symbol"] == "AAPL"
+    assert [e["event_type"] for e in ticket.ticket_events(db)[:2]] == ["filled", "submitted"]
+    assert ticket.ticket_events(db)[0]["detail"]["by"] == "order_sync"
+
+    providers.stock_px = 91.0
+    sell_rest = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "stock", "symbol": "AAPL", "side": "sell", "order_type": "limit", "quantity": 1, "limit_price": 110.0,
+    })
+    assert sell_rest["status"] == "open"
+    providers.stock_px = 125.0
+    sync2 = ticket.process_open_ticket_orders(settings, db, providers)
+    assert len(sync2["filled"]) == 1 and sync2["filled"][0]["side"] == "sell"
+    assert sync2["filled"][0]["realized_pnl"] > 0
+    book2 = ticket.ticket_portfolio(db, providers=providers)
+    assert book2["positions"] == [] and book2["open_orders"] == 0
+
+    providers.stock_px = 100.0
+    low = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "stock", "symbol": "MSFT", "side": "buy", "order_type": "limit", "quantity": 1, "limit_price": 50.0,
+    })
+    ticket.cancel_ticket_order(db, low["order"]["order_id"])
+    all_events = ticket.ticket_events(db)
+    assert any(e["event_type"] == "cancelled" and e["order_id"] == low["order"]["order_id"] for e in all_events)
+
+
+def test_allocation_planner_inverse_vol_cap_and_cash():
+    from crypto_desk.terminal import allocation
+
+    providers = _VolatileProviders()
+    watch = [
+        {"symbol": "BTC/USDT", "asset_class": "crypto", "name": "Bitcoin"},
+        {"symbol": "ETH/USDT", "asset_class": "crypto", "name": "Ethereum"},
+    ]
+    plan = allocation.build_allocation_plan(providers, watch)
+    ok = [r for r in plan["rows"] if r["ok"]]
+    assert len(ok) == 2
+    btc = next(r for r in ok if r["symbol"] == "BTC/USDT")
+    eth = next(r for r in ok if r["symbol"] == "ETH/USDT")
+    assert btc["annualized_volatility"] < eth["annualized_volatility"]
+    assert btc["weight"] == pytest.approx(0.25, abs=1e-6)
+    assert eth["weight"] == pytest.approx(0.25, abs=1e-6)
+    assert plan["allocated_weight"] == pytest.approx(0.5)
+    assert plan["cash_weight"] == pytest.approx(0.5)
+    assert "cash" in " ".join(plan["reasons"]).lower()
+
+    plan2 = allocation.build_allocation_plan(providers, watch + [
+        {"symbol": "SOL/USDT", "asset_class": "crypto", "name": "Solana"},
+    ])
+    ok2 = [r for r in plan2["rows"] if r["ok"]]
+    assert len(ok2) == 3
+    assert all(r["weight"] <= 0.25 + 1e-9 for r in ok2)
+    assert sum(r["weight"] for r in ok2) <= 1.0 + 1e-9
+    assert sum(r["risk_contribution"] for r in ok2) == pytest.approx(1.0, abs=1e-4)
+
+
+def test_research_lab_rl_and_model_zoo_deterministic():
+    from crypto_desk.terminal import research_lab
+
+    providers = _VolatileProviders()
+    result = research_lab.run_research_lab(providers, "BTC/USDT", "crypto", "1h")
+    assert result["symbol"] == "BTC/USDT" and result["rows_used"] >= research_lab.MIN_ROWS
+    assert result["train_rows"] + result["test_rows"] == result["rows_used"]
+    names = [m["name"] for m in result["models"]]
+    assert names == ["constant_baseline", "logistic_regression", "mlp_1hidden", "boosted_stumps"]
+    rl = result["rl"]
+    assert rl["holdout_bars"] == result["test_rows"]
+    assert rl["actions"] == ["flat", "long"] and len(rl["q_table"]) == 16
+    assert "no look-ahead" in result["note"].lower()
+    benchmark = result["models"][0]["buy_hold_return"]
+    for m in result["models"]:
+        assert 0.0 <= m["max_drawdown"] <= 1.0 + 1e-9
+        assert m["buy_hold_return"] == pytest.approx(benchmark)
+    assert rl["buy_hold_return"] == pytest.approx(benchmark, abs=1e-5)
+
+    again = research_lab.run_research_lab(providers, "BTC/USDT", "crypto", "1h")
+    assert again["rl"]["strategy_return"] == rl["strategy_return"]
+    assert again["rl"]["trades"] == rl["trades"]
+    assert again["models"] == result["models"]
+    stock = research_lab.run_research_lab(providers, "AAPL", "stock", "1d")
+    assert stock["symbol"] == "AAPL" and len(stock["models"]) == 4
+    stock_4h = research_lab.run_research_lab(providers, "AAPL", "stock", "4h")
+    assert stock_4h["timeframe"] == "1d"
+    with pytest.raises(ValueError):
+        research_lab.run_research_lab(providers, "BTC/USDT", "crypto", "2h")
+    with pytest.raises(ValueError, match="invalid US ticker"):
+        research_lab.run_research_lab(providers, "BTC/USDT", "stock", "1d")
+    with pytest.raises(ValueError, match="unsupported crypto symbol"):
+        research_lab.run_research_lab(providers, "NOPE/USDT", "crypto", "1h")
+
+
+class _StubSecProviders(PublicProviders):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[tuple[str, str | None]] = []
+
+    def _fetch_json(self, url, *, headers=None, timeout=None):
+        self.calls.append((url, (headers or {}).get("User-Agent")))
+        if "okx.com/api/v5/market/tickers" in url:
+            return {"code": "0", "data": [
+                {"instId": "BTC-USDT", "last": "100", "open24h": "99", "bidPx": "99.9", "askPx": "100.1",
+                 "vol24h": "10", "volCcy24h": "100000", "high24h": "101", "low24h": "98", "ts": "1700000000000"},
+            ]}
+        if "api.exchange.coinbase.com/products/" in url:
+            return {"bid": "99.5", "ask": "99.7", "price": "99.6", "volume": "1", "time": "2026-12-23T00:00:00Z"}
+        if "company_tickers.json" in url:
+            return {"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc."}}
+        if "submissions/CIK0000320193.json" in url:
+            return {
+                "name": "Apple Inc.", "sic": "3571", "sicDescription": "Electronic Computers",
+                "tickers": ["AAPL"], "exchanges": ["Nasdaq"], "fiscalYearEnd": "0930",
+                "filings": {"recent": {
+                    "form": ["144", "10-K", "10-Q"], "filingDate": ["2026-12-22", "2026-10-31", "2026-07-31"],
+                    "reportDate": ["", "2026-09-27", "2026-06-28"],
+                    "accessionNumber": ["0000320193-26-000200", "0000320193-26-000100", "0000320193-26-000050"],
+                    "primaryDocument": ["form144.htm", "aapl-20260927.htm", "aapl-20260628.htm"],
+                }},
+            }
+        if "companyfacts/CIK0000320193.json" in url:
+            return {"facts": {"us-gaap": {
+                "RevenueFromContractWithCustomerExcludingAssessedTax": {"units": {"USD": [
+                    {"end": "2026-09-27", "val": 100.0, "form": "10-Q", "fy": 2026, "fp": "Q4", "filed": "2026-10-31"},
+                    {"end": "2026-06-28", "val": 90.0, "form": "10-Q", "fy": 2026, "fp": "Q3", "filed": "2026-07-31"},
+                ]}},
+                "Revenues": {"units": {"USD": [
+                    {"end": "2026-09-27", "val": 999.0, "form": "10-Q", "fy": 2026, "fp": "Q4", "filed": "2026-10-31"},
+                ]}},
+            }}}
+        raise AssertionError(f"unexpected URL {url}")
+
+
+def test_providers_venues_and_sec_company_insight_parse():
+    providers = _StubSecProviders()
+    venues = providers.venues()
+    btc = next(r for r in venues["rows"] if r["symbol"] == "BTC/USDT")
+    assert btc["okx"]["bid"] == pytest.approx(99.9) and btc["coinbase"]["ask"] == pytest.approx(99.7)
+    assert btc["cross_gap_bps"] == pytest.approx((100.0 - 99.6) / 99.6 * 10_000.0, abs=0.02)
+    assert btc["cheaper_to_buy"] == "coinbase" and btc["better_to_sell"] == "okx"
+    assert btc["okx"]["spread_bps"] == pytest.approx(20.0, abs=0.05)
+    ids = {p["id"] for p in providers.status()["providers"]}
+    assert {"okx", "coinbase", "sec_edgar"} <= ids
+
+    insight = providers.company_insight("AAPL")
+    assert insight["available"] is True and insight["cik"] == "0000320193"
+    assert insight["name"] == "Apple Inc." and insight["sic_description"] == "Electronic Computers"
+    assert insight["filings"][0]["form"] == "10-K"
+    assert insight["filings"][0]["url"] == "https://www.sec.gov/Archives/edgar/data/320193/000032019326000100/aapl-20260927.htm"
+    revenue = insight["fundamentals"][0]
+    assert revenue["label"] == "Revenue" and revenue["unit"] == "USD"
+    assert revenue["values"][0]["val"] == pytest.approx(100.0) and revenue["values"][1]["val"] == pytest.approx(90.0)
+    assert [f["label"] for f in insight["fundamentals"]] == ["Revenue"]
+    missing = providers.company_insight("ZZZZ")
+    assert missing["available"] is False and "no SEC EDGAR" in missing["reason"]
+    sec_calls = [user_agent for url, user_agent in providers.calls if "sec.gov" in url and user_agent]
+    assert sec_calls and all("TraderPro" in ua for ua in sec_calls)
+
+
+def test_partial_sell_cancels_unbacked_resting_sell_limit(settings, db, monkeypatch):
+    fixed = (utc_now_ms() // DAY_MS) * DAY_MS + 12 * 3_600_000
+    monkeypatch.setattr(ticket, "utc_now_ms", lambda: fixed)
+    providers = _MoverProviders()
+    ticket.ensure_ticket_account(db)
+    assert ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "stock", "symbol": "AAPL", "side": "buy", "order_type": "market", "quantity": 1,
+    })["status"] == "filled"
+    rest = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "stock", "symbol": "AAPL", "side": "sell", "order_type": "limit", "quantity": 1, "limit_price": 110.0,
+    })
+    assert rest["status"] == "open"
+    providers.stock_px = 90.0
+    sold = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "stock", "symbol": "AAPL", "side": "sell", "order_type": "market", "quantity": 0.5,
+    })
+    assert sold["status"] == "filled"
+    book = ticket.ticket_portfolio(db, providers=providers)
+    assert book["positions"][0]["quantity"] == pytest.approx(0.5)
+    assert book["open_orders"] == 0
+    cancelled = next(o for o in book["orders"] if o["order_id"] == rest["order"]["order_id"])
+    assert cancelled["status"] == "cancelled" and "reduced" in (cancelled["meta"].get("cancel_reason") or "")
+    assert any(e["event_type"] == "cancelled" and e["detail"].get("unbacked") for e in book["events"])
+    providers.stock_px = 91.0
+    backed = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "stock", "symbol": "AAPL", "side": "sell", "order_type": "limit", "quantity": 0.5, "limit_price": 110.0,
+    })
+    assert backed["status"] == "open"
+    providers.stock_px = 130.0
+    sync = ticket.process_open_ticket_orders(settings, db, providers)
+    assert len(sync["filled"]) == 1 and sync["filled"][0]["order_id"] == backed["order"]["order_id"]
+    assert sync["still_open"] == 0

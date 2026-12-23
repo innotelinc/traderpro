@@ -20,6 +20,7 @@ from ..reports.daily import generate_daily_report
 from ..utils import iso_utc, json_dumps, new_id, utc_now_ms
 from . import ticket as ticket_mod
 from .sniper import DEFAULT_FILTERS, grade_rank, normalize_filters, run_sniper_scan
+from .universe import STOCK_OPTION_UNDERLYINGS
 
 RULE_KINDS = {"sniper_scan", "options_scan", "paper_cycle", "daily_report"}
 VALID_SCOPES = {"all", "crypto", "stocks", "options"}
@@ -40,6 +41,8 @@ AUTOMATION_QUOTE_MAX_AGE_SECONDS = {"crypto": 120.0, "stock": 1800.0, "etf": 180
 OLD_DEFAULT_RULE_NAMES = {
     "Sniper scan - all markets", "Options opportunity review", "Paper strategy cycle", "Hourly report refresh",
 }
+OLD_DEFAULT_OPTION_SYMBOLS = ["BTC-USD", "ETH-USD", "AAPL", "NVDA", "SPY"]
+DEFAULT_OPTION_SYMBOLS = ["BTC-USD", "ETH-USD", *(item.symbol for item in STOCK_OPTION_UNDERLYINGS)]
 DAY_MS = 86_400_000
 
 RULE_COLUMNS = [
@@ -106,8 +109,8 @@ def _clean_symbols(raw: Any) -> list[str]:
         text = item.upper()
         if text not in out:
             out.append(text)
-    if len(out) > 25:
-        raise ValueError("at most 25 symbols per rule")
+    if len(out) > 50:
+        raise ValueError("at most 50 symbols per rule")
     return out
 
 
@@ -300,7 +303,7 @@ def default_rules(now_ms: int | None = None) -> list[dict[str, Any]]:
             "name": "Options opportunity review",
             "kind": "options_scan",
             "asset_class": "options",
-            "symbols": ["BTC-USD", "ETH-USD", "AAPL", "NVDA", "SPY"],
+            "symbols": list(DEFAULT_OPTION_SYMBOLS),
             "timeframe": "auto",
             "conditions": {"notify_min_atm_iv": 0.8},
             "actions": ["store"],
@@ -350,16 +353,29 @@ def ensure_default_rules(db: Database, *, now_ms: int | None = None) -> int:
             db.insert_rows("automation_rules", RULE_COLUMNS, rows)
         return len(rows)
     existing = list_rules(db)
+    changed = 0
+    # Upgrade the original five-symbol options review rule to the broader default underlyings.
+    for rule in existing:
+        if (
+            rule.get("kind") == "options_scan"
+            and rule.get("name") == "Options opportunity review"
+            and list(rule.get("symbols") or []) == OLD_DEFAULT_OPTION_SYMBOLS
+        ):
+            db.execute(
+                "UPDATE automation_rules SET symbols_json = ?, updated_at = ? WHERE rule_id = ?",
+                [json_dumps(list(DEFAULT_OPTION_SYMBOLS)), now, rule["rule_id"]],
+            )
+            changed += 1
     names = {str(r.get("name") or "") for r in existing}
     has_ticket_action = any("paper_ticket" in (r.get("actions") or []) for r in existing)
     if has_ticket_action or "Sniper paper execution" in names or not OLD_DEFAULT_RULE_NAMES.issubset(names):
-        return 0
+        return changed
     spec = next((row for row in default_rules(now) if row["name"] == "Sniper paper execution"), None)
     if spec is None:
-        return 0
+        return changed
     with db.session():
         db.insert_rows("automation_rules", RULE_COLUMNS, [spec])
-    return 1
+    return changed + 1
 
 
 def list_rules(db: Database) -> list[dict[str, Any]]:
@@ -710,8 +726,26 @@ def _run_sniper(settings: Any, db: Database, providers: Any, rule: dict[str, Any
     return "ok", summary, details
 
 
+def _default_run_symbols(providers: Any) -> list[str]:
+    """Broad default option universe: crypto, top US movers, then preset underlyings (cap 20)."""
+    ordered = ["BTC-USD", "ETH-USD"]
+    top_fn = getattr(providers, "top_stock_universe", None)
+    if callable(top_fn):
+        try:
+            for inst in list(top_fn(limit=12) or []):
+                if getattr(inst, "asset_class", "") in {"stock", "etf"} and inst.symbol not in ordered:
+                    ordered.append(str(inst.symbol))
+        except Exception:  # noqa: BLE001 - fall back to the static presets
+            pass
+    for sym in DEFAULT_OPTION_SYMBOLS:
+        if sym not in ordered:
+            ordered.append(sym)
+    return ordered[:20]
+
+
 def _run_options(settings: Any, db: Database, providers: Any, rule: dict[str, Any], actions: list[str], notifier: Any) -> tuple[str, str, dict[str, Any]]:
-    symbols = list(rule.get("symbols") or ["BTC-USD", "ETH-USD", "AAPL", "NVDA", "SPY"])
+    configured = list(rule.get("symbols") or [])
+    symbols = _default_run_symbols(providers) if not configured or configured == DEFAULT_OPTION_SYMBOLS else configured
     conditions = dict(rule.get("conditions") or {})
     threshold = _finite(conditions.get("notify_min_atm_iv"), 0.8) or 0.8
     items: list[dict[str, Any]] = []
@@ -755,23 +789,43 @@ def _run_options(settings: Any, db: Database, providers: Any, rule: dict[str, An
     return "ok", summary_text, details
 
 
-def _run_paper(settings: Any, db: Database, rule: dict[str, Any], notifier: Any) -> tuple[str, str, dict[str, Any]]:
+def _run_paper(
+    settings: Any, db: Database, rule: dict[str, Any], notifier: Any, providers: Any = None
+) -> tuple[str, str, dict[str, Any]]:
     trader = PaperTrader(settings, db, notifier=notifier)
     try:
         result = trader.step(symbols=rule.get("symbols") or None)
     finally:
         trader.close()
+    ticket_sync: dict[str, Any] | None = None
+    if providers is not None:
+        try:
+            from . import ticket as ticket_mod
+
+            sync = ticket_mod.process_open_ticket_orders(settings, db, providers)
+            ticket_sync = {
+                "checked": sync.get("checked", 0),
+                "filled": len(sync.get("filled") or []),
+                "still_open": sync.get("still_open", 0),
+                "skipped": len(sync.get("skipped") or []),
+            }
+        except Exception as exc:  # noqa: BLE001 - ticket sync must not fail the paper rule
+            ticket_sync = {"error": f"{type(exc).__name__}: {exc}"[:200]}
     status = "ok" if result.get("status") != "error" else "error"
     summary = (
         f"Paper cycle {result.get('status')}: fills {len(result.get('fills') or [])}, "
         f"equity {result.get('equity')}, halted {result.get('halted')}"
     )
+    if ticket_sync is not None:
+        summary += f"; ticket sync filled {ticket_sync.get('filled', 0)} of {ticket_sync.get('checked', 0)} resting order(s)"
     details = {
         "ts": result.get("ts"), "status": result.get("status"), "equity": result.get("equity"),
         "cash": result.get("cash"), "fills": len(result.get("fills") or []),
         "orders": len(result.get("orders") or []), "halted": result.get("halted"),
         "reasons": (result.get("reasons") or [])[:5],
     }
+    if ticket_sync is not None:
+        details["ticket_sync"] = ticket_sync
     return status, summary, details
 
 
@@ -816,7 +870,7 @@ def run_rule(
         elif kind == "options_scan":
             status, summary, details = _run_options(settings, db, providers, rule, actions, notifier)
         elif kind == "paper_cycle":
-            status, summary, details = _run_paper(settings, db, rule, notifier)
+            status, summary, details = _run_paper(settings, db, rule, notifier, providers=providers)
         elif kind == "daily_report":
             status, summary, details = _run_report(settings, db, rule)
         else:

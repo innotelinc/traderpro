@@ -587,6 +587,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._json(200, app.api.portfolio(), head_only=head_only)
             elif path == "/api/terminal/correlation":
                 self._json(200, app.api.correlation(), head_only=head_only)
+            elif path == "/api/terminal/venues":
+                self._json(200, app.api.venues(), head_only=head_only)
+            elif path == "/api/terminal/company":
+                self._json(200, app.api.company(q1("symbol", "") or ""), head_only=head_only)
+            elif path == "/api/terminal/allocation":
+                self._json(200, app.api.allocation(), head_only=head_only)
+            elif path == "/api/terminal/research/lab":
+                self._json(
+                    200,
+                    app.api.research_lab(
+                        q1("symbol", "") or "",
+                        q1("asset_class", "crypto") or "crypto",
+                        q1("timeframe", "1d") or "1d",
+                    ),
+                    head_only=head_only,
+                )
             elif path == "/api/terminal/automation":
                 self._json(
                     200,
@@ -599,6 +615,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._json(200, app.api.research(), head_only=head_only)
             elif path == "/api/terminal/connections":
                 self._json(200, app.api.connections(), head_only=head_only)
+            elif path == "/api/terminal/live/overview":
+                refreshFlag = str(q1("refresh", "") or "").strip().lower() in {"1", "true", "yes"}
+                self._json(200, app.api.live_overview(refresh=refreshFlag), head_only=head_only)
             elif path == "/api/terminal/live/status":
                 self._json(200, {"live": app.api._readiness()}, head_only=head_only)
             else:
@@ -643,6 +662,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     result = api.ticket_cancel(body)
                 elif path == "/api/terminal/ticket/close":
                     result = api.ticket_close(body)
+                elif path == "/api/terminal/ticket/sync":
+                    result = api.ticket_sync(body)
                 elif path == "/api/terminal/paper/cycle":
                     result = api.run_paper_cycle()
                 elif path == "/api/terminal/watchlist":
