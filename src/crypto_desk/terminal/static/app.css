@@ -222,6 +222,8 @@ input::placeholder { color: var(--faint); }
 input:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
 select option { background: #0b1322; color: var(--text); }
 .field-submit { flex-direction: row; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+#rule-paper-fields { grid-column: 1 / -1; }
+#rule-form .field-submit { grid-column: 1 / -1; justify-content: flex-end; }
 .check-field label { display: flex; align-items: center; gap: 0.45rem; font-size: 0.8rem; color: var(--text); padding-bottom: 0.5rem; }
 .check-field input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--cyan); }
 .inline-form { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }

@@ -363,12 +363,26 @@
     const modal = $('#modal');
     if (modal) modal.hidden = true;
   }
-  function saveTokenFromModal() {
-    state.token = ($('#token-input').value || '').trim();
-    writeToken(state.token);
+  async function saveTokenFromModal() {
+    const value = ($('#token-input').value || '').trim();
+    state.token = value;
+    writeToken(value);
+    let summary;
+    try {
+      summary = await reloadSummary();
+    } catch (err) {
+      toast(err.message || String(err), 'err');
+      return;
+    }
+    if (value && !((summary.write_access || {}).allowed)) {
+      state.token = '';
+      writeToken('');
+      openTokenModal('Admin token was not accepted. Check DESK_ADMIN_TOKEN.');
+      return;
+    }
     closeTokenModal();
-    toast(state.token ? 'Token saved for this tab. Writes will use it.' : 'Token cleared.', 'ok');
-    reloadSummary().then(() => refreshCurrent()).catch(() => {});
+    toast(value ? 'Admin token accepted. Writes are unlocked for this tab.' : 'Token cleared.', 'ok');
+    refreshCurrent().catch(() => {});
   }
   function clearTokenFromModal() {
     state.token = '';
