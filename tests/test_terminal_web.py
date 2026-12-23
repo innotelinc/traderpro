@@ -185,6 +185,113 @@ def test_options_expiry_picker_api(terminal_server):
     assert code == 400 and "YYYY-MM-DD" in body
 
 
+def test_symbol_search_arbitrary_quote_and_options(terminal_server):
+    base, _ = terminal_server
+    code, _, body = _request(base, "/api/terminal/search?q=AMD")
+    assert code == 200
+    results = json.loads(body)["results"]
+    assert results[0]["symbol"] == "AMD" and results[0]["asset_class"] == "stock"
+
+    code, _, body = _request(base, "/api/terminal/search?q=Apple")
+    assert code == 200 and any(r["symbol"] == "AAPL" for r in json.loads(body)["results"])
+
+    occ = "AAPL270115C00200000"
+    code, _, body = _request(base, "/api/terminal/search?q=" + occ)
+    assert code == 200
+    option = json.loads(body)["results"][0]
+    assert option["asset_class"] == "option" and option["underlying"] == "AAPL"
+    assert option["expiration"] == "2027-01-15" and option["strike"] == 200.0
+
+    code, _, body = _request(base, "/api/terminal/search?q=ZZZZZ")
+    assert code == 200 and json.loads(body)["results"][0]["symbol"] == "ZZZZZ"
+    code, _, body = _request(base, "/api/terminal/search?q=amd")
+    assert code == 200 and json.loads(body)["results"][0]["symbol"] == "AMD"
+    code, _, body = _request(base, "/api/terminal/search?q=BTC-USD")
+    assert code == 200
+    crypto_hits = json.loads(body)["results"]
+    assert crypto_hits and crypto_hits[0]["symbol"] == "BTC/USDT" and crypto_hits[0]["asset_class"] == "crypto"
+    assert all(r["symbol"] != "BTC-USD" or r["asset_class"] != "stock" for r in crypto_hits)
+
+    code, _, body = _request(base, "/api/terminal/search")
+    assert code == 400
+
+    code, _, body = _request(base, "/api/terminal/quote?symbol=AMD&asset_class=stock")
+    assert code == 200
+    quote = json.loads(body)["quote"]
+    assert quote["symbol"] == "AMD" and quote["watched"] is False and quote["price"] == 100.0
+    code, _, body = _request(base, "/api/terminal/quote?symbol=VTI&asset_class=etf")
+    assert code == 200 and json.loads(body)["quote"]["asset_class"] == "etf"
+
+    code, _, body = _request(base, "/api/terminal/quote?symbol=AMD")
+    assert code == 200 and json.loads(body)["quote"]["symbol"] == "AMD"
+    code, _, body = _request(base, "/api/terminal/quote?symbol=BTC/USDT&asset_class=crypto")
+    assert code == 200 and json.loads(body)["quote"]["asset_class"] == "crypto"
+    code, _, body = _request(base, "/api/terminal/quote?symbol=BTC-USD")
+    assert code == 200 and json.loads(body)["quote"]["asset_class"] == "crypto"
+    code, _, body = _request(base, "/api/terminal/quote?symbol=AMD&asset_class=option")
+    assert code == 400
+
+    code, _, body = _request(base, "/api/terminal/options?underlying=AMD")
+    assert code == 200
+    chain = json.loads(body)
+    assert chain["asset_class"] == "stock_option" and chain["error"] is None
+    code, _, body = _request(base, "/api/terminal/options?underlying=" + occ)
+    assert code == 200
+    parsed = json.loads(body)
+    assert parsed["asset_class"] == "stock_option" and parsed["expiration"] is not None
+
+
+def test_ticket_cancel_close_and_topline_updates(terminal_server):
+    base, _ = terminal_server
+    payload = {"asset_class": "crypto", "symbol": "BTC/USDT", "side": "buy", "order_type": "market", "quantity": 0.25}
+    code, _, body = _request(base, "/api/terminal/ticket/order", "POST", payload, AUTH)
+    assert code == 200 and json.loads(body)["status"] == "filled"
+
+    code, _, body = _request(base, "/api/terminal/portfolio")
+    portfolio = json.loads(body)
+    book = portfolio["ticket"]
+    assert book["positions"] and book["positions"][0]["market_value"] > 0
+    assert book["positions_value"] > 0 and book["exposure"] > 0
+    assert book["equity"] == pytest.approx(book["cash"] + book["positions_value"])
+    assert book["cashflow"]["equity"] == pytest.approx(book["equity"])
+    assert book["cashflow"]["unrealized_pnl"] == pytest.approx(book["unrealized_pnl"])
+
+    code, _, body = _request(base, "/api/terminal/summary")
+    summary_book = json.loads(body)["ticket"]
+    assert summary_book["equity"] == pytest.approx(book["equity"])
+    assert summary_book["exposure"] == pytest.approx(book["exposure"])
+    assert summary_book["positions"][0]["market_value"] > 0
+
+    rest = _request(base, "/api/terminal/ticket/order", "POST", {
+        "asset_class": "stock", "symbol": "AAPL", "side": "buy", "order_type": "limit", "quantity": 1, "limit_price": 50.0,
+    }, AUTH)
+    assert rest[0] == 200 and json.loads(rest[2])["status"] == "open"
+    order_id = json.loads(rest[2])["order"]["order_id"]
+
+    code, _, _ = _request(base, "/api/terminal/ticket/cancel", "POST", {"order_id": order_id})
+    assert code == 403
+    code, _, body = _request(base, "/api/terminal/ticket/cancel", "POST", {"order_id": order_id}, AUTH)
+    assert code == 200
+    cancelled = json.loads(body)
+    assert cancelled["cancelled"] is True and cancelled["ticket"]["open_orders"] == 0
+
+    code, _, _ = _request(base, "/api/terminal/ticket/close", "POST", {"symbol": "BTC/USDT"})
+    assert code == 403
+    code, _, body = _request(base, "/api/terminal/ticket/close", "POST", {"symbol": "BTC/USDT"}, AUTH)
+    assert code == 200
+    closed = json.loads(body)
+    assert closed["status"] == "filled"
+    after = closed["ticket"]
+    assert after["positions"] == [] and after["exposure"] == 0
+    assert after["positions_value"] == 0 and after["open_positions"] == 0
+    assert after["cash"] > book["cash"]
+    assert after["equity"] == pytest.approx(after["cash"])
+    assert after["cashflow"]["realized_pnl"] < 0
+
+    code, _, body = _request(base, "/api/terminal/ticket/close", "POST", {"symbol": "BTC/USDT"}, AUTH)
+    assert code == 400 and "no open ticket position" in body
+
+
 def test_automation_rule_places_simulated_ticket_order_via_api(terminal_server):
     base, _ = terminal_server
     code, _, body = _request(base, "/api/terminal/automation/rules", "POST", {

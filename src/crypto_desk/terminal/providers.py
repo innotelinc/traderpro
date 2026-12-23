@@ -729,6 +729,85 @@ class PublicProviders:
             "as_of": utc_now_ms(),
         }
 
+    def search_symbols(self, query: str, limit: int = 12) -> list[dict[str, Any]]:
+        """Search US stocks/ETFs and supported crypto by ticker or company name.
+
+        Yahoo Finance search is best-effort; curated names and a direct ticker fallback keep
+        search useful when that endpoint is slow or blocked. Any valid stock ticker can also
+        be quoted directly with stock_quote().
+        """
+        q = str(query or "").strip()
+        if not q:
+            return []
+        cap = max(1, min(int(limit), 20))
+
+        def load() -> list[dict[str, Any]]:
+            results: list[dict[str, Any]] = []
+            seen: set[str] = set()
+
+            def add(symbol: str, name: str, asset_class: str, exchange: str, source: str) -> None:
+                sym = str(symbol or "").strip().upper()
+                if not sym or sym in seen or len(results) >= cap:
+                    return
+                seen.add(sym)
+                results.append({
+                    "symbol": sym, "name": str(name or sym)[:120], "asset_class": asset_class,
+                    "exchange": exchange, "source": source,
+                })
+
+            needle = q.lower()
+            for inst in (*STOCK_INSTRUMENTS, *CRYPTO_INSTRUMENTS):
+                if needle in inst.symbol.lower() or needle in inst.name.lower():
+                    add(inst.symbol, inst.name, inst.asset_class, "OKX" if inst.asset_class == "crypto" else "US", "curated")
+
+            raw = q.upper()
+            norm = normalize_crypto_symbol(raw)
+            crypto_like = bool(
+                "/" in raw or raw.endswith(("-USD", "USDT", "USDC"))
+                or norm in CRYPTO_BY_SYMBOL
+                or any(inst.symbol.split("/", 1)[0] == raw for inst in CRYPTO_INSTRUMENTS)
+            )
+            if crypto_like:
+                paired = CRYPTO_BY_SYMBOL.get(f"{norm.split('/', 1)[0]}/USDT")
+                if paired is not None:
+                    add(paired.symbol, paired.name, "crypto", "OKX", "curated")
+
+            try:
+                query = urllib.parse.urlencode({
+                    "q": q, "quotesCount": cap, "newsCount": 0, "enableFuzzyQuery": "false",
+                })
+                payload = self._fetch_json(f"{YAHOO_BASE}/v1/finance/search?{query}", timeout=min(float(self.timeout), 8.0))
+            except PublicDataError:
+                payload = {}
+            rows = payload.get("quotes") if isinstance(payload, dict) else None
+            for item in rows if isinstance(rows, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                sym = str(item.get("symbol") or "").strip().upper()
+                qtype = str(item.get("quoteType") or "").strip().upper()
+                name = str(item.get("longname") or item.get("shortname") or sym)
+                exchange = str(item.get("exchDisp") or item.get("exchange") or "US")
+                if qtype in {"EQUITY", "ETF"} and STOCK_SYMBOL_RE.fullmatch(sym):
+                    add(sym, name, "etf" if qtype == "ETF" else "stock", exchange, "yahoo_finance")
+                elif qtype == "CRYPTOCURRENCY":
+                    mapped = normalize_crypto_symbol(sym)
+                    if mapped.endswith("/USD"):
+                        mapped = mapped[:-4] + "/USDT"
+                    if mapped in CRYPTO_BY_SYMBOL:
+                        add(mapped, name, "crypto", "OKX", "yahoo_finance")
+
+            if STOCK_SYMBOL_RE.fullmatch(raw) and raw not in seen and not crypto_like:
+                company_match = any(q.lower() in str(item.get("name") or "").lower() for item in results)
+                if not results or raw == q or not company_match:
+                    inst = STOCK_BY_SYMBOL.get(raw)
+                    results.insert(0, {
+                        "symbol": raw, "name": inst.name if inst else raw,
+                        "asset_class": inst.asset_class if inst else "stock", "exchange": "US", "source": "ticker",
+                    })
+            return results[:cap]
+
+        return self._cached(f"search:{q.lower()}:{cap}", 60.0, load, "yahoo_search")
+
     def option_underlyings(self) -> list[dict[str, Any]]:
         return [
             {"symbol": i.symbol, "name": i.name, "asset_class": i.asset_class, "source": "okx" if i.asset_class == "crypto_option" else "marketdata.app / yahoo_finance fallback"}

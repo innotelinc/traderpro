@@ -13,18 +13,23 @@ What it does:
   underlyings (trend, RSI, ATR, volume, structure, spread, volatility). Each setup gets a grade
   (A+ to D), entry/stop/target plan, reward/risk, and position size.
 - **Options desk**: chain analytics for OKX crypto options and MarketData.app/Yahoo US stock
-  options: expiry picker, ATM implied volatility, 25-delta skew, put/call ratios, max pain,
-  expected move, near-the-money chain with greeks, cashflow-style quote-quality flags
-  (freshness, spread, open interest), a compact wheel planner for US options, and descriptive tags.
-- **Markets**: public quotes and candlestick charts (SMA20/SMA50, volume, RSI, ATR), watchlist
-  with add/remove.
+  options for any US ticker (presets are suggestions only): expiry picker, ATM implied
+  volatility, 25-delta skew, put/call ratios, max pain, expected move, near-the-money chain with
+  greeks, cashflow-style quote-quality flags (freshness, spread, open interest), a compact wheel
+  planner for US options, and descriptive tags.
+- **Markets**: public preset quotes, symbol/company search for any US stock or ETF plus
+  supported crypto, direct quote lookup, OCC option symbol routing, and candlestick charts
+  (SMA20/SMA50, volume, RSI, ATR), watchlist with add/remove.
 - **Automation**: DuckDB-stored rules (`sniper_scan`, `options_scan`, `paper_cycle`,
   `daily_report`) with a background scheduler, run history, Telegram alerts or dry-run outbox.
   Sniper rules can place simulated ticket orders under explicit caps (grade, all-in USD per
   order, orders per run, orders per day). Automation never sends live orders.
-- **Portfolio & ticket**: strategy paper account plus a separate simulated order ticket
-  (`sim-ticket`, $100k) with market and marketable-limit fills at public top of book plus costs,
-  cashflow ledger, positions, and realized PnL.
+- **Portfolio & ticket**: combined paper-book topline (equity, cash, exposure, open positions)
+  on Portfolio and the Overview headline KPIs across the strategy paper account and the separate
+  simulated order ticket (`sim-ticket`, $100k) with market and marketable-limit fills at public
+  top of book plus costs, live public marks, cashflow ledger, positions, realized and unrealized
+  PnL, close-position button, and cancel-open-order button. Open views poll every 20-30 seconds
+  so background paper and ticket fills update the topline without a manual refresh.
 - **Risk**: policy limits, latest risk decision and checks, events, a position-size
   calculator, and a watchlist correlation monitor (trailing daily returns for up to 6
   symbols, annualized volatility, and high-overlap warnings).
@@ -65,7 +70,9 @@ lives in `data/desk.duckdb`.
 Before deploy, run the offline UI browser check: `node scripts/browser_check.mjs`. It starts a
 temporary local server with fake providers, drives headless Chrome, and checks the Options
 expiry picker, the Automation new-rule form layout (including paper-order fields at 1440 px and
-400 px), and the admin token reject/accept/write flow. It needs Node 22+ and Chrome or Edge.
+400 px), the admin token reject/accept/write flow, any-ticker search and arbitrary option
+underlying, OCC option routing, ticket topline updates, close position, and cancel open order.
+It needs Node 22+ and Chrome or Edge.
 
 Without `uv` on Windows: `.venv/Scripts/python.exe -m crypto_desk <command>`; on macOS/Linux:
 `.venv/bin/python -m crypto_desk <command>`.
@@ -86,8 +93,11 @@ and recent feed errors instead of hiding them.
 - **Sniper**: choose market scope (all, crypto, stocks, options), timeframe, minimum grade,
   optional symbols, risk %, and plan equity. Scans are stored in `terminal_scans` and
   `sniper_candidates`; rejected candidates show exact reasons.
-- **Options**: pick an underlying (BTC-USD, ETH-USD, AAPL, NVDA, TSLA, SPY, QQQ), pick an expiry
-  (provider default by default, or any listed expiry date), and load the chain. The API accepts
+- **Markets & Options search**: type a US ticker or company name in Markets to search any US
+  stock or ETF (Yahoo Finance search with curated names and direct ticker fallback), then click
+  a result to load its public quote and chart. Options accepts any US stock ticker or BTC-USD /
+  ETH-USD in its input box (presets are datalist suggestions only), and accepts an OCC option
+  symbol such as `AAPL270115C00200000` to open that underlying and expiry. The API accepts
   `expiration=YYYY-MM-DD`. Analytics are descriptive, not advice.
 - **Automation**: seeded rules include two enabled rules: "Sniper scan - all markets" every 300
   seconds (alerts on grade A or higher; Telegram when configured, otherwise dry-run outbox) and
@@ -107,7 +117,11 @@ and recent feed errors instead of hiding them.
 - **Paper ticket**: buy or sell crypto spot, stocks, or ETFs using quantity or notional with
   market or limit orders. Market and marketable-limit orders fill against the public ask/bid plus
   fees and slippage. Buy fees are added to cost basis so realized PnL reconciles with cash.
-  Resting limits are recorded open and do not auto-fill in this build. No shorting; max order
+  Resting limits are recorded open and do not auto-fill in this build; cancel them with the
+  Cancel button in Ticket orders. Close any open ticket position with the Close button, which
+  submits a simulated market sell for the full quantity. Ticket equity, cash, position value,
+  exposure, and unrealized PnL mark against public quotes and feed the combined Portfolio
+  topline after every fill, cancel, or close. No shorting; max order
   size is 25% of ticket equity. Automation can place market buys on this ticket when a Sniper
   rule enables `paper_ticket`; each order records its rule origin, and the rule's daily cap counts
   only that rule's automation-origin orders. Automation previews also require a valid spread and

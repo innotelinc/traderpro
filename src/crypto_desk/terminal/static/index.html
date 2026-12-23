@@ -92,7 +92,7 @@
         </div>
       </div>
       <div class="kpi-grid">
-        <div class="kpi"><div class="kpi-label">Paper equity</div><div id="ov-equity" class="kpi-value">—</div><div id="ov-equity-sub" class="kpi-sub">Strategy account</div></div>
+        <div class="kpi"><div class="kpi-label">Paper equity</div><div id="ov-equity" class="kpi-value">—</div><div id="ov-equity-sub" class="kpi-sub">Strategy + ticket books</div></div>
         <div class="kpi"><div class="kpi-label">Day P&amp;L</div><div id="ov-daypnl" class="kpi-value">—</div><div id="ov-daypnl-sub" class="kpi-sub">Since UTC day start</div></div>
         <div class="kpi"><div class="kpi-label">Exposure</div><div id="ov-exposure" class="kpi-value">—</div><div id="ov-exposure-sub" class="kpi-sub">Positions at mid</div></div>
         <div class="kpi"><div class="kpi-label">Drawdown</div><div id="ov-drawdown" class="kpi-value">—</div><div id="ov-drawdown-sub" class="kpi-sub">From high-water mark</div></div>
@@ -179,7 +179,7 @@
         <div>
           <div class="eyebrow">Markets</div>
           <h1>Live public markets</h1>
-          <p class="muted">Crypto spot from OKX, stocks and ETFs from public feeds. Select a row to load its chart.</p>
+          <p class="muted">Crypto spot from OKX, stocks and ETFs from public feeds. Search any US ticker or company name, or an OCC option symbol, beyond the preset quotes. Select a row to load its chart.</p>
         </div>
         <div class="head-actions">
           <button id="quotes-refresh-btn" class="btn btn-ghost" type="button">Refresh quotes</button>
@@ -193,8 +193,12 @@
               <button class="seg-btn" data-scope="crypto" type="button">Crypto</button>
               <button class="seg-btn" data-scope="stocks" type="button">Stocks &amp; ETFs</button>
             </div>
-            <input id="market-search" class="search-input" type="search" placeholder="Search symbol…" aria-label="Search symbols">
+            <div class="toolbar-search">
+              <input id="market-search" class="search-input" type="search" placeholder="Search or enter any ticker…" aria-label="Search symbols">
+              <button id="market-search-btn" class="btn btn-ghost btn-sm" type="button">Look up</button>
+            </div>
           </div>
+          <div id="market-search-results" class="search-results" hidden></div>
           <div id="quotes-meta" class="meta-line"></div>
           <div class="table-wrap">
             <table class="data-table quote-table">
@@ -223,10 +227,11 @@
         <div>
           <div class="eyebrow">Options desk</div>
           <h1>Options chain analytics</h1>
-          <p class="muted">Crypto options from OKX and US stock options from MarketData.app with Yahoo Finance fallback. Choose an expiry for the chain. Descriptive analytics, not advice.</p>
+          <p class="muted">Crypto options from OKX and US stock options from MarketData.app with Yahoo Finance fallback. Type any US stock ticker (for example AMD or PLTR) or BTC-USD / ETH-USD, then choose an expiry. Presets are suggestions only. Descriptive analytics, not advice.</p>
         </div>
         <div class="head-actions">
-          <select id="options-underlying" aria-label="Option underlying"></select>
+          <input id="options-underlying" class="search-input option-symbol-input" type="search" list="options-underlying-list" placeholder="Any ticker (AMD, AAPL, BTC-USD)" aria-label="Option underlying" autocomplete="off" value="BTC-USD">
+          <datalist id="options-underlying-list"></datalist>
           <select id="options-expiry" aria-label="Option expiry" disabled><option value="">Default expiry</option></select>
           <button id="options-load-btn" class="btn btn-primary" type="button">Load chain</button>
         </div>
@@ -323,6 +328,7 @@
           <button id="pf-paper-cycle-btn" class="btn btn-ghost" type="button">Run paper cycle</button>
         </div>
       </div>
+      <div id="pf-topline" class="kpi-grid"><div class="card empty">Loading paper books topline…</div></div>
       <div class="section-title"><h2>Strategy paper account</h2><span class="chip chip-muted">Validated strategies only · simulated</span></div>
       <div id="pf-paper-cards" class="kpi-grid"></div>
       <div class="grid-2">
@@ -355,16 +361,16 @@
         <div class="stack">
           <div id="pf-ticket-cards" class="kpi-grid compact-grid"></div>
           <div class="card">
-            <div class="card-head"><div><h2>Ticket positions</h2><p class="card-sub">Separate from the strategy paper account.</p></div></div>
+            <div class="card-head"><div><h2>Ticket positions</h2><p class="card-sub">Separate from the strategy paper account. Marked at public quotes; close any position with a simulated market sell.</p></div></div>
             <div id="pf-ticket-positions" class="table-wrap"><div class="empty">No ticket positions.</div></div>
           </div>
           <div class="card">
-            <div class="card-head"><div><h2>Ticket orders</h2><p class="card-sub">Market and marketable-limit fills at public top of book plus costs.</p></div></div>
+            <div class="card-head"><div><h2>Ticket orders</h2><p class="card-sub">Market and marketable-limit fills at public top of book plus costs. Cancel resting limit orders here.</p></div></div>
             <div id="pf-ticket-orders" class="table-wrap"><div class="empty">No ticket orders yet.</div></div>
           </div>
         </div>
         <div class="card ticket-card">
-          <div class="card-head"><div><h2>Paper order ticket</h2><p class="card-sub">Buy or sell crypto spot, stocks, or ETFs. No shorting.</p></div></div>
+          <div class="card-head"><div><h2>Paper order ticket</h2><p class="card-sub">Buy or sell crypto spot, stocks, or ETFs. No shorting. Any valid US stock ticker works.</p></div></div>
           <form id="ticket-form" class="stack">
             <div class="form-grid two">
               <div class="field"><label for="ticket-asset">Asset class</label>

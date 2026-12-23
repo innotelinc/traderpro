@@ -24,7 +24,7 @@ from . import live as live_mod
 from .correlation import build_correlation_snapshot
 from .features import FEATURE_MIGRATIONS, MIGRATION_NOTE
 from .providers import PublicDataError, PublicProviders
-from .universe import DEFAULT_WATCHLIST, UNDERLYING_BY_SYMBOL, get_instrument, normalize_crypto_symbol
+from .universe import DEFAULT_WATCHLIST, UNDERLYING_BY_SYMBOL, get_instrument, normalize_crypto_symbol, parse_option_occ
 
 
 class ApiError(Exception):
@@ -266,7 +266,7 @@ class TerminalAPI:
             "safety": "Public market data. Paper execution is the default. Live broker orders are locked unless server env gates and an armed session allow them.",
             "write_access": access,
             "paper": paper,
-            "ticket": ticket.ticket_portfolio(self.db, order_limit=5),
+            "ticket": ticket.ticket_portfolio(self.db, order_limit=5, providers=self.providers),
             "latest_scan": scan,
             "sniper": {
                 "n_scans": int(counts.get("scans") or 0),
@@ -315,6 +315,11 @@ class TerminalAPI:
             },
         }
 
+    def _mark_watched(self, quote: dict[str, Any], watch: set[tuple[Any, Any]]) -> dict[str, Any]:
+        cls = str(quote.get("asset_class") or "").lower()
+        quote["watched"] = (quote.get("symbol"), cls) in watch
+        return quote
+
     def quotes(self, scope: str = "all") -> dict[str, Any]:
         scope = (scope or "all").strip().lower()
         if scope not in {"all", "crypto", "stocks"}:
@@ -322,10 +327,62 @@ class TerminalAPI:
         result = self.providers.quotes(scope)
         watch = {(w["symbol"], w["asset_class"]) for w in self.watchlist()}
         for quote in result.get("quotes") or []:
-            quote["watched"] = (quote.get("symbol"), quote.get("asset_class")) in watch or (
-                quote.get("symbol"), "etf" if quote.get("asset_class") == "etf" else quote.get("asset_class")
-            ) in watch
+            self._mark_watched(quote, watch)
         return result
+
+    def search(self, query: str) -> dict[str, Any]:
+        """Search any US stock/ETF, supported crypto, or OCC option symbol."""
+        q = str(query or "").strip()
+        if not q:
+            raise ApiError(400, "q is required")
+        if len(q) > 80:
+            raise ApiError(400, "query is too long")
+        occ = parse_option_occ(q)
+        if occ is not None:
+            label = "Call" if occ["right"] == "call" else "Put"
+            results = [{
+                "symbol": occ["symbol"], "name": f"{occ['underlying']} {occ['expiration']} {occ['strike']:g} {label}",
+                "asset_class": "option", "exchange": "OCC", "source": "occ",
+                "underlying": occ["underlying"], "expiration": occ["expiration"],
+                "strike": occ["strike"], "right": occ["right"],
+            }]
+            return {"query": q, "results": results, "as_of": _iso(utc_now_ms())}
+        try:
+            results = self.providers.search_symbols(q, limit=12)
+        except PublicDataError as exc:
+            raise ApiError(502, str(exc)) from exc
+        return {"query": q, "results": results, "as_of": _iso(utc_now_ms())}
+
+    def quote(self, symbol: str, asset_class: str | None = None) -> dict[str, Any]:
+        """Look up one stock, ETF, or crypto quote by symbol, including uncurated tickers."""
+        raw = str(symbol or "").strip()
+        if not raw:
+            raise ApiError(400, "symbol is required")
+        cls = str(asset_class or "").strip().lower()
+        if cls and cls not in {"crypto", "stock", "etf"}:
+            raise ApiError(400, "asset_class must be crypto, stock, or etf")
+        if cls:
+            inst = get_instrument(raw, "crypto" if cls == "crypto" else cls)
+            if inst is None or (cls == "crypto" and inst.asset_class != "crypto") or (
+                cls in {"stock", "etf"} and inst.asset_class not in {"stock", "etf"}
+            ):
+                raise ApiError(400, f"unsupported {cls} symbol: {raw}")
+        else:
+            inst = get_instrument(raw)
+            if inst is None:
+                raise ApiError(400, f"unsupported symbol: {raw}")
+            cls = inst.asset_class
+        try:
+            quote = dict(self.providers.quote_for(inst.asset_class, inst.symbol))
+        except PublicDataError as exc:
+            raise ApiError(502, str(exc)) from exc
+        quote["symbol"] = inst.symbol
+        quote["asset_class"] = inst.asset_class
+        if not quote.get("name") or str(quote.get("name")) == inst.symbol:
+            quote["name"] = inst.name
+        watch = {(w["symbol"], w["asset_class"]) for w in self.watchlist()}
+        self._mark_watched(quote, watch)
+        return {"quote": quote, "as_of": _iso(utc_now_ms())}
 
     def chart(self, symbol: str, asset_class: str = "crypto", timeframe: str = "1d") -> dict[str, Any]:
         if not symbol:
@@ -347,6 +404,15 @@ class TerminalAPI:
         sym = str(underlying or "").strip().upper()
         if not sym:
             raise ApiError(400, "underlying is required")
+        occ = parse_option_occ(sym)
+        if occ is not None:
+            sym = str(occ["underlying"])
+            if expiration in (None, ""):
+                expiration = str(occ["expiration"])
+        if "/" in sym:
+            base, quote = sym.split("/", 1)
+            if quote in {"USD", "USDT", "USDC"}:
+                sym = f"{base}-USD"
         exp: str | None = None
         if expiration not in (None, ""):
             exp = str(expiration).strip()
@@ -487,7 +553,7 @@ class TerminalAPI:
             e["ts"] = _iso(e.get("ts"))
         return {
             "paper": {**paper, **paper_extra},
-            "ticket": ticket.ticket_portfolio(self.db, order_limit=30),
+            "ticket": ticket.ticket_portfolio(self.db, order_limit=30, providers=self.providers),
             "risk": {
                 "policy": risk_policy.to_dict(),
                 "decisions": decisions,
@@ -633,6 +699,20 @@ class TerminalAPI:
     def ticket_order(self, body: dict[str, Any]) -> dict[str, Any]:
         try:
             return ticket.submit_ticket_order(self.settings, self.db, self.providers, body)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except PublicDataError as exc:
+            raise ApiError(502, str(exc)) from exc
+
+    def ticket_cancel(self, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return ticket.cancel_ticket_order(self.db, str(body.get("order_id") or ""), providers=self.providers)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+
+    def ticket_close(self, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return ticket.close_ticket_position(self.settings, self.db, self.providers, str(body.get("symbol") or ""))
         except ValueError as exc:
             raise ApiError(400, str(exc)) from exc
         except PublicDataError as exc:

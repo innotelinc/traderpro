@@ -39,23 +39,34 @@
     const wa = s.write_access || {};
     const risk = s.risk || {};
 
-    // headline KPIs
-    if (p.exists) {
-      setKpi('#ov-equity', fmtMoney(p.equity), '', '#ov-equity-sub',
-        fmtPct(p.return_pct, 2, true) + ' since inception · ' + (p.open_positions || 0) + ' open');
+    // headline KPIs: combined paper books topline (strategy paper + ticket)
+    const tk = pf.ticket || {};
+    if (p.exists || tk.exists) {
+      const paperEquity = num(p.equity) || 0;
+      const ticketEquity = num(tk.equity) || 0;
+      const totalEquity = paperEquity + ticketEquity;
+      const paperCash = num(p.cash) || 0;
+      const ticketCash = num(tk.cash) || 0;
+      const totalCash = paperCash + ticketCash;
+      const paperPvRaw = num(p.positions_value);
+      const paperPv = paperPvRaw !== null ? paperPvRaw : Math.max(0, paperEquity - paperCash);
+      const totalPv = paperPv + (num(tk.positions_value) || 0);
+      const exp = totalEquity > 0 ? totalPv / totalEquity : null;
+      const opens = Number(p.open_positions || 0) + (tk.positions || []).length;
+      setKpi('#ov-equity', fmtMoney(totalEquity), '', '#ov-equity-sub',
+        'Strategy ' + fmtMoney(paperEquity) + ' · Ticket ' + fmtMoney(ticketEquity));
       const dp = num(p.day_pnl);
       setKpi('#ov-daypnl', dp === null ? '—' : fmtMoney(dp, 2, true), dp === null ? '' : dp > 0 ? 'pos' : dp < 0 ? 'neg' : '',
-        '#ov-daypnl-sub', fmtPct(p.day_pnl_pct, 2, true) + ' today');
-      const exp = num(p.exposure);
+        '#ov-daypnl-sub', dp === null ? 'Strategy account only' : fmtPct(p.day_pnl_pct, 2, true) + ' today · strategy');
       setKpi('#ov-exposure', exp === null ? '—' : fmtPct(exp, 1, false), exp !== null && exp > 0.75 ? 'warn' : '',
-        '#ov-exposure-sub', (p.open_positions || 0) + ' position(s) · mid marks');
+        '#ov-exposure-sub', fmtMoney(totalCash) + ' cash · ' + opens + ' position(s) at public marks');
       const dd = num(p.drawdown);
       setKpi('#ov-drawdown', dd === null ? '—' : fmtPct(dd, 2, false), dd !== null && dd > 0.05 ? 'neg' : dd !== null && dd > 0 ? 'warn' : '',
-        '#ov-drawdown-sub', p.halted ? 'HALTED: ' + (p.halt_reason || 'risk kill switch') : (p.high_water_mark != null ? 'High-water ' + fmtMoney(p.high_water_mark) : 'From high-water mark'));
+        '#ov-drawdown-sub', !p.exists ? 'Strategy account not started' : p.halted ? 'HALTED: ' + (p.halt_reason || 'risk kill switch') : (p.high_water_mark != null ? 'High-water ' + fmtMoney(p.high_water_mark) : 'From high-water mark'));
     } else {
-      setKpi('#ov-equity', 'Not started', '', '#ov-equity-sub', 'Run a paper cycle to start');
+      setKpi('#ov-equity', 'Not started', '', '#ov-equity-sub', 'Run a paper cycle or ticket order');
       setKpi('#ov-daypnl', '—', '', '#ov-daypnl-sub', 'No equity snapshot yet');
-      setKpi('#ov-exposure', '—', '', '#ov-exposure-sub', 'Positions at mid');
+      setKpi('#ov-exposure', '—', '', '#ov-exposure-sub', 'Positions at public marks');
       setKpi('#ov-drawdown', '—', '', '#ov-drawdown-sub', 'From high-water mark');
     }
 

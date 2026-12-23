@@ -23,7 +23,7 @@
     view: 'overview',
     marketPick: null,
     markets: {
-      scope: 'all', quotes: [], errors: [], asOf: null, search: '',
+      scope: 'all', quotes: [], errors: [], asOf: null, search: '', searchResults: [], searching: false,
       chartSymbol: null, chartClass: null, chartName: '', timeframe: null, chart: null, chartKey: '',
     },
     sniper: { scan: null, history: [], rejectedOpen: false },
@@ -203,7 +203,7 @@
     if (['ok', 'filled', 'approved', 'submitted', 'armed'].includes(s)) cls = 'badge-ok';
     else if (['partial', 'open', 'would_rest', 'warn', 'paused', 'unknown'].includes(s)) cls = 'badge-warn';
     else if (['error', 'rejected', 'failed', 'blocked', 'halted'].includes(s)) cls = 'badge-error';
-    else if (['skipped', 'idle', 'not started', 'never run'].includes(s)) cls = 'badge-neutral';
+    else if (['skipped', 'idle', 'not started', 'never run', 'cancelled'].includes(s)) cls = 'badge-neutral';
     return '<span class="badge ' + cls + '">' + esc(status || 'unknown') + '</span>';
   }
   TP.statusBadge = statusBadge;

@@ -757,6 +757,10 @@
       if (state.token === undefined) return;
       TP.refreshOverview().catch(() => {});
     }, 30000);
+    setInterval(() => {
+      if (document.hidden || state.view !== 'portfolio') return;
+      TP.loadPortfolio().catch(() => {});
+    }, 20000);
     setInterval(updateLiveCountdown, 1000);
 
     const initial = String(window.location.hash || '').replace('#', '');

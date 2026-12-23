@@ -89,6 +89,48 @@ class FakeProviders:
             "last_errors": {}, "cache_entries": 0, "as_of": utc_now_ms(),
         }
 
+    def search_symbols(self, query: str, limit: int = 12) -> list[dict]:
+        q = str(query or "").strip()
+        if not q:
+            return []
+        needle = q.lower()
+        known = [
+            {"symbol": "AAPL", "name": "Apple Inc.", "asset_class": "stock", "exchange": "US", "source": "fake"},
+            {"symbol": "SPY", "name": "SPDR S&P 500 ETF", "asset_class": "etf", "exchange": "US", "source": "fake"},
+            {"symbol": "AMD", "name": "Advanced Micro Devices", "asset_class": "stock", "exchange": "US", "source": "fake"},
+            {"symbol": "BTC/USDT", "name": "Bitcoin", "asset_class": "crypto", "exchange": "OKX", "source": "fake"},
+        ]
+        out = [item for item in known if needle in item["symbol"].lower() or needle in item["name"].lower()]
+        raw = q.upper()
+        norm = raw.replace("-", "/")
+        crypto_like = "/" in raw or raw.endswith(("-USD", "USDT", "USDC")) or raw in {"BTC", "ETH", "SOL", "XRP", "BNB", "DOGE", "AVAX", "LINK"}
+        if crypto_like and not any(item["asset_class"] == "crypto" for item in out):
+            if norm.split("/", 1)[0] == "BTC":
+                out.insert(0, known[3])
+        if not out and not crypto_like and all(ch.isalnum() or ch in ".-" for ch in raw) and len(raw) <= 10:
+            out.append({"symbol": raw, "name": raw, "asset_class": "stock", "exchange": "US", "source": "ticker"})
+        return out[: max(1, min(int(limit), 20))]
+
+    def chart_data(self, symbol: str, asset_class: str = "crypto", timeframe: str = "1d") -> dict:
+        from crypto_desk.terminal.indicators import compute_indicators
+
+        data = bars()
+        ind = compute_indicators(data)
+        tail = data[-180:]
+        start = max(0, len(data) - len(tail))
+        series = (lambda key: list(ind[key][start:])) if ind.get("ok") else (lambda key: [])
+        return {
+            "symbol": symbol, "asset_class": asset_class, "timeframe": timeframe, "source": "fake",
+            "bars": [{k: b[k] for k in ("ts", "open", "high", "low", "close", "volume")} for b in tail],
+            "ts": [int(b["ts"]) for b in tail],
+            "sma20": series("sma20"), "sma50": series("sma50"),
+            "summary": {
+                "price": ind.get("close_now"), "change_pct": ind.get("change_pct"), "rsi": ind.get("rsi_now"),
+                "atr_pct": ind.get("atr_pct"), "sma20": ind.get("sma20_now"), "sma50": ind.get("sma50_now"),
+                "vol_ratio": ind.get("vol_ratio"), "n_bars": len(data),
+            },
+        }
+
     def option_underlyings(self) -> list[dict]:
         return [{"symbol": "BTC-USD", "name": "Bitcoin", "asset_class": "crypto_option", "source": "fake"}]
 

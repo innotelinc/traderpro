@@ -567,6 +567,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._json(200, app.api.summary(write_access=self._write_access()), head_only=head_only)
             elif path == "/api/terminal/quotes":
                 self._json(200, app.api.quotes(q1("asset_class", "all") or "all"), head_only=head_only)
+            elif path == "/api/terminal/search":
+                self._json(200, app.api.search(q1("q", "") or ""), head_only=head_only)
+            elif path == "/api/terminal/quote":
+                self._json(200, app.api.quote(q1("symbol", "") or "", q1("asset_class")), head_only=head_only)
             elif path == "/api/terminal/chart":
                 self._json(
                     200,
@@ -635,6 +639,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     result = api.ticket_preview(body)
                 elif path == "/api/terminal/ticket/order":
                     result = api.ticket_order(body)
+                elif path == "/api/terminal/ticket/cancel":
+                    result = api.ticket_cancel(body)
+                elif path == "/api/terminal/ticket/close":
+                    result = api.ticket_close(body)
                 elif path == "/api/terminal/paper/cycle":
                     result = api.run_paper_cycle()
                 elif path == "/api/terminal/watchlist":

@@ -39,6 +39,8 @@
     const pick = state.marketPick;
     state.marketPick = null;
     if (pick) { m.scope = 'all'; m.chartSymbol = null; }
+    m.searchResults = [];
+    renderSearchResults();
     await loadQuotes(pick);
   }
 
@@ -206,24 +208,114 @@
     }
   }
 
+  function renderSearchResults() {
+    const box = $('#market-search-results');
+    if (!box) return;
+    const results = state.markets.searchResults || [];
+    if (!results.length) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = results.map((r, idx) => {
+      const cls = r.asset_class === 'crypto' ? 'Crypto' : r.asset_class === 'etf' ? 'ETF' : r.asset_class === 'option' ? 'Option' : 'Stock';
+      const label = r.symbol + ' · ' + (r.name || '') + ' · ' + cls;
+      return '<button class="btn btn-ghost btn-sm" type="button" data-search-index="' + idx + '" title="' + esc(label) + '">' +
+        esc(r.symbol) + ' <span class="muted">' + esc(r.name || '') + '</span> <span class="chip chip-muted">' + esc(cls) + '</span></button>';
+    }).join('');
+  }
+
+  async function lookupSymbol(result) {
+    if (!result) return;
+    if (result.asset_class === 'option') {
+      state.options.pending = { symbol: result.underlying, expiration: result.expiration || null };
+      showView('options');
+      return;
+    }
+    const cls = result.asset_class === 'crypto' ? 'crypto' : result.asset_class === 'etf' ? 'etf' : 'stock';
+    const btn = $('#market-search-btn');
+    const load = async () => {
+      try {
+        const res = await api('/api/terminal/quote?symbol=' + encodeURIComponent(result.symbol) + '&asset_class=' + encodeURIComponent(cls));
+        const q = res.quote;
+        const m = state.markets;
+        m.quotes = [q].concat((m.quotes || []).filter((x) => !(x.symbol === q.symbol && x.asset_class === q.asset_class)));
+        m.searchResults = [];
+        m.search = '';
+        const input = $('#market-search');
+        if (input) input.value = '';
+        renderSearchResults();
+        updateSymbolList();
+        selectChart(q.symbol, q.asset_class, q.name || '');
+        toast(q.symbol + ' loaded from public quotes.', 'ok');
+      } catch (err) { toast(err.message, 'err'); }
+    };
+    if (btn) await withBusy(btn, 'Loading…', load);
+    else await load();
+  }
+
+  async function globalSearch(autoPick) {
+    const input = $('#market-search');
+    const q = String((input && input.value) || '').trim();
+    if (!q) { toast('Type a ticker, company name, or OCC option symbol.', 'err'); return; }
+    const m = state.markets;
+    const btn = $('#market-search-btn');
+    const doFetch = async () => {
+      const res = await api('/api/terminal/search?q=' + encodeURIComponent(q));
+      m.searchResults = res.results || [];
+      renderSearchResults();
+      return m.searchResults;
+    };
+    let results = [];
+    try {
+      m.searching = true;
+      results = btn ? await withBusy(btn, 'Searching…', doFetch) : await doFetch();
+    } catch (err) {
+      toast(err.message, 'err');
+      return;
+    } finally {
+      m.searching = false;
+    }
+    if (!results.length) {
+      toast('No symbols found for "' + q + '".', 'err');
+      return;
+    }
+    if (autoPick) {
+      const upper = q.toUpperCase();
+      const exact = results.find((r) => String(r.symbol).toUpperCase() === upper) || (results.length === 1 ? results[0] : null);
+      if (exact) await lookupSymbol(exact);
+    }
+  }
+
   // ================================================================ options
   async function enterOptions() {
     const o = state.options;
     const sel = $('#options-underlying');
+    const listEl = $('#options-underlying-list');
     if (!o.loaded) {
       try {
         const res = await api('/api/terminal/options/underlyings');
         o.list = res.underlyings || [];
-        if (sel) {
-          sel.innerHTML = o.list.map((u) => '<option value="' + esc(u.symbol) + '">' + esc(u.symbol) + ' · ' + esc(u.name) + ' · ' + esc(u.asset_class === 'crypto_option' ? 'crypto options' : 'US options') + '</option>').join('');
+        if (listEl) {
+          listEl.innerHTML = o.list.map((u) => '<option value="' + esc(u.symbol) + '">' + esc(u.name + ' · ' + (u.asset_class === 'crypto_option' ? 'crypto options' : 'US options')) + '</option>').join('');
         }
         o.loaded = true;
       } catch (err) { toast(err.message, 'err'); }
     }
-    if (o.pending) { o.current = o.pending; o.pending = null; o.expiration = null; }
+    if (o.pending) {
+      if (typeof o.pending === 'object') {
+        o.current = o.pending.symbol;
+        o.expiration = o.pending.expiration || null;
+      } else {
+        o.current = o.pending;
+        o.expiration = null;
+      }
+      o.pending = null;
+    }
     if (!o.current) {
-      const first = o.list.find((u) => u.symbol === 'BTC-USD') || o.list[0];
-      o.current = first ? first.symbol : null;
+      const first = (o.list || []).find((u) => u.symbol === 'BTC-USD') || (o.list || [])[0];
+      o.current = first ? first.symbol : 'BTC-USD';
     }
     if (sel && o.current) sel.value = o.current;
     if (o.current) await fetchOptions(o.current, o.expiration);
@@ -258,16 +350,18 @@
 
   async function fetchOptions(symbol, expiration) {
     const o = state.options;
-    const requested = symbol;
+    const requested = String(symbol || '').trim().toUpperCase();
+    if (!requested) { toast('Enter any stock ticker or BTC-USD / ETH-USD.', 'err'); return; }
     const exp = expiration === undefined ? (o.expiration || null) : (expiration || null);
-    o.current = symbol;
+    o.current = requested;
     o.expiration = exp;
-    const key = symbol + '|' + (exp || '');
+    const key = requested + '|' + (exp || '');
     o.reqKey = key;
+    o.loadingKey = key;
     const meta = $('#options-meta');
-    if (meta) meta.textContent = 'Loading option chain for ' + symbol + (exp ? ' · expiry ' + exp : '') + '…';
+    if (meta) meta.textContent = 'Loading option chain for ' + requested + (exp ? ' · expiry ' + exp : '') + '…';
     try {
-      const url = '/api/terminal/options?underlying=' + encodeURIComponent(symbol) +
+      const url = '/api/terminal/options?underlying=' + encodeURIComponent(requested) +
         (exp ? '&expiration=' + encodeURIComponent(exp) : '');
       const data = await api(url);
       if (o.reqKey !== key) return;
@@ -276,8 +370,10 @@
       renderOptions();
     } catch (err) {
       if (o.reqKey !== key) return;
-      o.data = { underlying: symbol, error: err.message, contracts: [], tags: [] };
+      o.data = { underlying: requested, error: err.message, contracts: [], tags: [] };
       renderOptions();
+    } finally {
+      if (o.loadingKey === key) o.loadingKey = null;
     }
   }
 
@@ -458,10 +554,34 @@
       loadQuotes();
     });
     const search = $('#market-search');
-    if (search) search.addEventListener('input', () => { state.markets.search = search.value || ''; renderQuotes(); });
+    if (search) {
+      search.addEventListener('input', () => {
+        state.markets.search = search.value || '';
+        if (!search.value.trim()) {
+          state.markets.searchResults = [];
+          renderSearchResults();
+        }
+        renderQuotes();
+      });
+      search.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          globalSearch(true);
+        }
+      });
+    }
+    const searchBtn = $('#market-search-btn');
+    if (searchBtn) searchBtn.addEventListener('click', () => globalSearch(false));
+    const searchResults = $('#market-search-results');
+    if (searchResults) searchResults.addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-search-index]');
+      if (!btn) return;
+      const item = (state.markets.searchResults || [])[Number(btn.dataset.searchIndex)];
+      if (item) lookupSymbol(item);
+    });
     const refreshBtn = $('#quotes-refresh-btn');
     if (refreshBtn) refreshBtn.addEventListener('click', () => {
-      withBusy(refreshBtn, 'Refreshing…', () => loadQuotes());
+      withBusy(refreshBtn, 'Refreshing…', async () => { await loadQuotes(); });
     });
     const body = $('#quotes-body');
     if (body) body.addEventListener('click', (event) => {
@@ -491,15 +611,38 @@
     if (optLoad) optLoad.addEventListener('click', () => {
       const sel = $('#options-underlying');
       const expSel = $('#options-expiry');
-      if (sel && sel.value) fetchOptions(sel.value, expSel ? (expSel.value || null) : undefined);
+      const symbol = String(sel ? sel.value : '').trim().toUpperCase();
+      if (!symbol) { toast('Enter any stock ticker or BTC-USD / ETH-USD.', 'err'); return; }
+      const exp = expSel ? (expSel.value || null) : null;
+      if (state.options.loadingKey === symbol + '|' + (exp || '')) return;
+      withBusy(optLoad, 'Loading…', () => fetchOptions(symbol, exp === null ? undefined : exp));
     });
     const optSel = $('#options-underlying');
-    if (optSel) optSel.addEventListener('change', () => {
-      state.options.expiration = null;
-      const expSel = $('#options-expiry');
-      if (expSel) expSel.value = '';
-      if (optSel.value) fetchOptions(optSel.value, null);
-    });
+    if (optSel) {
+      optSel.addEventListener('input', () => {
+        const o = state.options;
+        const val = String(optSel.value || '').trim().toUpperCase();
+        if (val !== String(o.current || '').toUpperCase()) {
+          o.expiration = null;
+          const expSel = $('#options-expiry');
+          if (expSel) expSel.value = '';
+        }
+      });
+      optSel.addEventListener('change', () => {
+        const expSel = $('#options-expiry');
+        if (expSel) expSel.value = '';
+        state.options.expiration = null;
+        if (String(optSel.value || '').trim()) fetchOptions(optSel.value, null);
+      });
+      optSel.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          const expSel = $('#options-expiry');
+          const symbol = String(optSel.value || '').trim().toUpperCase();
+          if (symbol) fetchOptions(symbol, expSel ? (expSel.value || null) : null);
+        }
+      });
+    }
     const expSel = $('#options-expiry');
     if (expSel) expSel.addEventListener('change', () => {
       const o = state.options;
@@ -519,6 +662,9 @@
   TP.selectChart = selectChart;
   TP.renderQuotes = renderQuotes;
   TP.updateSymbolList = updateSymbolList;
+  TP.globalSearch = globalSearch;
+  TP.lookupSymbol = lookupSymbol;
+  TP.renderSearchResults = renderSearchResults;
   TP.enterOptions = enterOptions;
   TP.fetchOptions = fetchOptions;
   TP.renderOptions = renderOptions;

@@ -12,7 +12,7 @@ from crypto_desk.terminal import automation, live, sniper, ticket
 from crypto_desk.terminal.indicators import compute_indicators
 from crypto_desk.terminal.options import summarize_crypto_chain, summarize_stock_chain, summarize_yahoo_stock_chain
 from crypto_desk.terminal.providers import PublicDataError, PublicProviders
-from crypto_desk.terminal.universe import CRYPTO_INSTRUMENTS
+from crypto_desk.terminal.universe import CRYPTO_INSTRUMENTS, parse_option_occ
 from crypto_desk.utils import utc_now_ms
 from terminal_fakes import FakeProviders, bars, quote
 
@@ -27,6 +27,17 @@ def settings(tmp_path):
     )
     s.ensure_dirs()
     return s
+
+
+def test_parse_option_occ_valid_and_invalid():
+    parsed = parse_option_occ("aapl270115c00200000")
+    assert parsed is not None
+    assert parsed["underlying"] == "AAPL" and parsed["expiration"] == "2027-01-15"
+    assert parsed["right"] == "call" and parsed["strike"] == pytest.approx(200.0)
+    put = parse_option_occ("SPY261218P00450000")
+    assert put is not None and put["right"] == "put" and put["strike"] == pytest.approx(450.0)
+    assert parse_option_occ("AAPL279999C00200000") is None
+    assert parse_option_occ("AAPL") is None and parse_option_occ("") is None
 
 
 def test_indicators_are_causal_on_synthetic_trend():
@@ -633,6 +644,48 @@ def test_sim_ticket_preview_fill_sell_and_resting_limit(settings, db):
     assert rest["status"] == "open" and rest["order"]["fill_price"] is None
     book3 = ticket.ticket_portfolio(db)
     assert book3["open_orders"] == 1
+
+
+def test_ticket_topline_marks_cancel_and_close(settings, db):
+    providers = FakeProviders()
+    ticket.ensure_ticket_account(db)
+    bought = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "crypto", "symbol": "BTC/USDT", "side": "buy", "order_type": "market", "quantity": 0.5,
+    })
+    assert bought["status"] == "filled"
+    marked = ticket.ticket_portfolio(db, providers=providers)
+    assert marked["positions"][0]["mark_source"] == "fake"
+    pos = marked["positions"][0]
+    assert pos["market_price"] == pytest.approx(100.0)
+    assert pos["market_value"] == pytest.approx(50.0)
+    assert marked["positions_value"] == pytest.approx(50.0)
+    assert marked["cash"] < marked["starting_cash"]
+    assert marked["equity"] == pytest.approx(marked["cash"] + marked["positions_value"])
+    assert marked["exposure"] == pytest.approx(50.0 / marked["equity"])
+    assert marked["cashflow"]["equity"] == pytest.approx(marked["equity"])
+
+    rest = ticket.submit_ticket_order(settings, db, providers, {
+        "asset_class": "stock", "symbol": "AAPL", "side": "buy", "order_type": "limit", "quantity": 1, "limit_price": 50.0,
+    })
+    assert rest["status"] == "open"
+    cancelled = ticket.cancel_ticket_order(db, rest["order"]["order_id"])
+    assert cancelled["cancelled"] is True
+    assert cancelled["ticket"]["open_orders"] == 0
+    cancelled_row = next(o for o in cancelled["ticket"]["orders"] if o["order_id"] == rest["order"]["order_id"])
+    assert cancelled_row["status"] == "cancelled"
+    with pytest.raises(ValueError, match="only open orders"):
+        ticket.cancel_ticket_order(db, rest["order"]["order_id"])
+
+    closed = ticket.close_ticket_position(settings, db, providers, "BTC/USDT")
+    assert closed["status"] == "filled"
+    assert closed["order"]["side"] == "sell" and closed["order"]["quantity"] == pytest.approx(0.5)
+    after = ticket.ticket_portfolio(db, providers=providers)
+    assert after["positions"] == [] and after["positions_value"] == 0
+    assert after["exposure"] == 0 and after["open_positions"] == 0
+    assert after["cash"] > marked["cash"]
+    assert after["cashflow"]["realized_pnl"] < 0  # round trip at the same public mid pays fees/spread
+    with pytest.raises(ValueError, match="no open ticket position"):
+        ticket.close_ticket_position(settings, db, providers, "BTC/USDT")
 
 
 def test_live_gateway_locked_until_gates_and_arm(db):

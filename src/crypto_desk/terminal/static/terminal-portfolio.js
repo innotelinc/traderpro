@@ -22,6 +22,34 @@
     const pf = state.portfolio || {};
     const paper = pf.paper || {};
     const tk = pf.ticket || {};
+
+    const topEl = $('#pf-topline');
+    if (topEl) {
+      if (!paper.exists && !tk.exists) {
+        topEl.innerHTML = '<div class="card empty" style="grid-column:1/-1">No paper books yet. Run a paper cycle or submit a ticket order.</div>';
+      } else {
+        const paperEquity = num(paper.equity) || 0;
+        const ticketEquity = num(tk.equity) || 0;
+        const totalEquity = paperEquity + ticketEquity;
+        const paperCash = num(paper.cash) || 0;
+        const ticketCash = num(tk.cash) || 0;
+        const totalCash = paperCash + ticketCash;
+        const paperPosValueRaw = num(paper.positions_value);
+        const paperPosValue = paperPosValueRaw !== null ? paperPosValueRaw : Math.max(0, paperEquity - paperCash);
+        const ticketPosValue = num(tk.positions_value) || 0;
+        const totalPosValue = paperPosValue + ticketPosValue;
+        const totalExposure = totalEquity > 0 ? totalPosValue / totalEquity : null;
+        const paperOpen = Number(paper.open_positions || 0);
+        const ticketOpen = (tk.positions || []).length;
+        topEl.innerHTML = [
+          kpiCard('Paper equity', fmtMoney(totalEquity), 'Strategy ' + fmtMoney(paperEquity) + ' · Ticket ' + fmtMoney(ticketEquity)),
+          kpiCard('Cash', fmtMoney(totalCash), 'Strategy ' + fmtMoney(paperCash) + ' · Ticket ' + fmtMoney(ticketCash)),
+          kpiCard('Exposure', fmtPct(totalExposure, 1, false), fmtMoney(totalPosValue) + ' at public marks'),
+          kpiCard('Open positions', String(paperOpen + ticketOpen), 'Strategy ' + paperOpen + ' · Ticket ' + ticketOpen),
+        ].join('');
+      }
+    }
+
     const paperCards = $('#pf-paper-cards');
 
     if (paperCards) {
@@ -56,7 +84,8 @@
         ['Realized PnL', pc.realized_pnl, tc.realized_pnl],
         ['Unrealized PnL', pc.unrealized_pnl, null],
         ['Cash', pc.cash, tc.cash],
-        ['Equity / equity at cost', pc.equity, tc.equity_at_cost],
+        ['Equity (ticket at public marks)', pc.equity, tc.equity],
+        ['Equity at cost', null, tc.equity_at_cost],
       ];
       cfEl.innerHTML = '<table class="data-table cashflow-table"><thead><tr><th>Item</th><th class="num">Strategy paper</th><th class="num">Ticket book</th></tr></thead><tbody>' +
         cfRows.map((r) => '<tr><td>' + esc(r[0]) + '</td><td class="num">' + esc(fmtMoney(r[1])) + '</td><td class="num">' + esc(fmtMoney(r[2])) + '</td></tr>').join('') +
@@ -94,11 +123,12 @@
     if (tkCards) {
       if (tk.exists) {
         tkCards.innerHTML = [
+          kpiCard('Ticket equity', fmtMoney(tk.equity), 'Cash + positions at public marks'),
           kpiCard('Ticket cash', fmtMoney(tk.cash), 'Starting ' + fmtMoney(tk.starting_cash)),
-          kpiCard('Equity at cost', fmtMoney(tk.equity_at_cost), 'Cash plus position cost basis'),
+          kpiCard('Ticket exposure', fmtPct(tk.exposure, 1, false), fmtMoney(tk.positions_value) + ' at public marks'),
           kpiCard('Realized PnL', fmtMoney(tc.realized_pnl, 2, true), 'Closed ticket lots', num(tc.realized_pnl) > 0 ? 'pos' : num(tc.realized_pnl) < 0 ? 'neg' : ''),
-          kpiCard('Fees paid', fmtMoney(tc.fees_paid, 4), 'Simulated cost model'),
-          kpiCard('Open orders', String(tk.open_orders || 0), 'Resting limits do not auto-fill'),
+          kpiCard('Unrealized PnL', fmtMoney(tc.unrealized_pnl, 2, true), 'Positions at public marks minus cost', num(tc.unrealized_pnl) > 0 ? 'pos' : num(tc.unrealized_pnl) < 0 ? 'neg' : ''),
+          kpiCard('Open orders', String(tk.open_orders || 0), 'Resting limits can be cancelled'),
         ].join('');
       } else {
         tkCards.innerHTML = '<div class="card empty" style="grid-column:1/-1">Ticket account is not initialized yet.</div>';
@@ -108,18 +138,22 @@
     const tkPos = $('#pf-ticket-positions');
     if (tkPos) {
       const positions = tk.positions || [];
-      if (!positions.length) tkPos.innerHTML = emptyRow(6, 'No ticket positions. Use the paper order ticket to simulate a trade.');
-      else tkPos.innerHTML = '<table class="data-table"><thead><tr><th>Symbol</th><th>Class</th><th class="num">Qty</th><th class="num">Avg entry</th><th class="num">Cost basis</th><th>Updated</th></tr></thead><tbody>' +
-        positions.map((p) => '<tr><td><strong>' + esc(p.symbol) + '</strong></td><td>' + esc(assetClassLabel(p.asset_class)) + '</td><td class="num">' + esc(fmtQty(p.quantity)) + '</td><td class="num">' + esc(fmtPrice(p.avg_entry_price)) + '</td><td class="num">' + esc(fmtMoney((num(p.quantity) || 0) * (num(p.avg_entry_price) || 0))) + '</td><td>' + esc(fmtTs(p.updated_at)) + '</td></tr>').join('') +
+      if (!positions.length) tkPos.innerHTML = emptyRow(9, 'No ticket positions. Use the paper order ticket to simulate a trade.');
+      else tkPos.innerHTML = '<table class="data-table"><thead><tr><th>Symbol</th><th>Class</th><th class="num">Qty</th><th class="num">Avg entry</th><th class="num">Mark</th><th class="num">Cost basis</th><th class="num">Market value</th><th class="num">Unrealized</th><th>Action</th></tr></thead><tbody>' +
+        positions.map((p) => {
+          const upl = num(p.unrealized_pnl);
+          const costTag = (p.mark_source && p.mark_source !== 'cost_basis') ? '' : ' <span class="chip chip-muted">cost</span>';
+          return '<tr><td><strong>' + esc(p.symbol) + '</strong></td><td>' + esc(assetClassLabel(p.asset_class)) + '</td><td class="num">' + esc(fmtQty(p.quantity)) + '</td><td class="num">' + esc(fmtPrice(p.avg_entry_price)) + '</td><td class="num">' + esc(fmtPrice(p.market_price)) + costTag + '</td><td class="num">' + esc(fmtMoney((num(p.quantity) || 0) * (num(p.avg_entry_price) || 0))) + '</td><td class="num">' + esc(fmtMoney(p.market_value)) + '</td><td class="num ' + (upl > 0 ? 'pos' : upl < 0 ? 'neg' : '') + '">' + esc(fmtMoney(p.unrealized_pnl, 2, true)) + '</td><td class="ticket-action-cell"><button class="btn btn-ghost btn-sm" type="button" data-ticket-close="' + esc(p.symbol) + '">Close</button></td></tr>';
+        }).join('') +
         '</tbody></table>';
     }
 
     const tkOrders = $('#pf-ticket-orders');
     if (tkOrders) {
       const orders = tk.orders || [];
-      if (!orders.length) tkOrders.innerHTML = emptyRow(11, 'No ticket orders yet.');
-      else tkOrders.innerHTML = '<table class="data-table"><thead><tr><th>When</th><th>Symbol</th><th>Side</th><th>Type</th><th>Status</th><th class="num">Qty</th><th class="num">Limit</th><th class="num">Fill</th><th class="num">Notional</th><th class="num">Fee</th><th class="num">Realized PnL</th></tr></thead><tbody>' +
-        orders.map((o) => '<tr><td class="nowrap">' + esc(fmtTs(o.ts)) + '</td><td><strong>' + esc(o.symbol) + '</strong></td><td>' + sideBadge(o.side) + '</td><td>' + esc(String(o.order_type || '').toUpperCase()) + '</td><td>' + statusBadge(o.status) + '</td><td class="num">' + esc(fmtQty(o.quantity)) + '</td><td class="num">' + (o.limit_price === null || o.limit_price === undefined ? '—' : esc(fmtPrice(o.limit_price))) + '</td><td class="num">' + (o.fill_price === null || o.fill_price === undefined ? '—' : esc(fmtPrice(o.fill_price))) + '</td><td class="num">' + esc(fmtMoney(o.notional)) + '</td><td class="num">' + esc(fmtMoney(o.fee, 4)) + '</td><td class="num ' + (num(o.realized_pnl) > 0 ? 'pos' : num(o.realized_pnl) < 0 ? 'neg' : '') + '">' + esc(fmtMoney(o.realized_pnl, 2, true)) + '</td></tr>').join('') +
+      if (!orders.length) tkOrders.innerHTML = emptyRow(12, 'No ticket orders yet.');
+      else tkOrders.innerHTML = '<table class="data-table"><thead><tr><th>When</th><th>Symbol</th><th>Side</th><th>Type</th><th>Status</th><th class="num">Qty</th><th class="num">Limit</th><th class="num">Fill</th><th class="num">Notional</th><th class="num">Fee</th><th class="num">Realized PnL</th><th>Action</th></tr></thead><tbody>' +
+        orders.map((o) => '<tr><td class="nowrap">' + esc(fmtTs(o.ts)) + '</td><td><strong>' + esc(o.symbol) + '</strong></td><td>' + sideBadge(o.side) + '</td><td>' + esc(String(o.order_type || '').toUpperCase()) + '</td><td>' + statusBadge(o.status) + '</td><td class="num">' + esc(fmtQty(o.quantity)) + '</td><td class="num">' + (o.limit_price === null || o.limit_price === undefined ? '—' : esc(fmtPrice(o.limit_price))) + '</td><td class="num">' + (o.fill_price === null || o.fill_price === undefined ? '—' : esc(fmtPrice(o.fill_price))) + '</td><td class="num">' + esc(fmtMoney(o.notional)) + '</td><td class="num">' + esc(fmtMoney(o.fee, 4)) + '</td><td class="num ' + (num(o.realized_pnl) > 0 ? 'pos' : num(o.realized_pnl) < 0 ? 'neg' : '') + '">' + esc(fmtMoney(o.realized_pnl, 2, true)) + '</td><td class="ticket-action-cell">' + (o.status === 'open' ? '<button class="btn btn-ghost btn-sm" type="button" data-ticket-cancel="' + esc(o.order_id) + '">Cancel</button>' : '—') + '</td></tr>').join('') +
         '</tbody></table>';
     }
   }
@@ -298,6 +332,36 @@
       if (form) form.reset();
       syncTicketType();
       clearTicketPreview();
+    });
+    const tkPosEl = $('#pf-ticket-positions');
+    if (tkPosEl) tkPosEl.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-ticket-close]');
+      if (!btn) return;
+      const symbol = btn.dataset.ticketClose;
+      if (!window.confirm('Close the paper ticket position in ' + symbol + ' at market? This is a simulated order only.')) return;
+      await withBusy(btn, 'Closing…', async () => {
+        try {
+          const res = await api('/api/terminal/ticket/close', { method: 'POST', body: { symbol: symbol } });
+          toast(res.message || ('Closed ' + symbol + '.'), 'ok');
+          clearTicketPreview();
+          await loadPortfolio();
+          TP.reloadSummary().catch(() => {});
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    });
+    const tkOrdersEl = $('#pf-ticket-orders');
+    if (tkOrdersEl) tkOrdersEl.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-ticket-cancel]');
+      if (!btn) return;
+      const orderId = btn.dataset.ticketCancel;
+      await withBusy(btn, 'Cancelling…', async () => {
+        try {
+          const res = await api('/api/terminal/ticket/cancel', { method: 'POST', body: { order_id: orderId } });
+          toast(res.message || 'Order cancelled.', 'ok');
+          await loadPortfolio();
+          TP.reloadSummary().catch(() => {});
+        } catch (err) { toast(err.message, 'err'); }
+      });
     });
   }
 

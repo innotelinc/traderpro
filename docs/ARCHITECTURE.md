@@ -284,11 +284,17 @@ Module layout:
   `terminal-desk.js`, `terminal-automation.js`, `terminal-portfolio.js`, `terminal-risk.js`,
   `terminal-ops.js`, `app.js`) share `window.TP`; CSP allows same-origin scripts and styles only.
   Views: Overview, Sniper, Markets, Options, Automation, Portfolio, Risk, Research, Connections.
+  Markets has any-ticker search with a result list; Portfolio has the combined paper topline and
+  ticket close/cancel buttons.
   The legacy dashboard stays at `/classic`.
 - Public data (`terminal/providers.py`): OKX public REST for crypto spot quotes, closed candles,
   crypto option instruments/tickers/summary and index price; Yahoo Finance chart for US
   stock/ETF candles, quote fallback, and (with a cookie/crumb session) an option-chain fallback;
   MarketData.app free public endpoints for stock/ETF quotes, option expirations, and chains.
+  `search_symbols` combines curated crypto matches, Yahoo Finance `/v1/finance/search` for any
+  US stock/ETF ticker or company name, and a direct valid-ticker fallback; `GET
+  /api/terminal/quote` looks up any valid stock/ETF ticker directly. OCC symbols are parsed by
+  `universe.parse_option_occ` and route to the options desk with underlying and expiry.
   When MarketData.app rejects a stock option symbol (HTTP 401 on the free tier for several
   tickers), the chain uses Yahoo Finance; Yahoo has no greeks, so skew falls back to OTM
   implied volatility, and IVs on contracts without a valid bid/ask are ignored (Yahoo often
@@ -307,9 +313,11 @@ Module layout:
   expirations (epoch ms, up to 24), ATM IV, 25-delta skew (or OTM 2-8% skew when delta is
   unavailable), PCR (open interest when present, else volume), max pain, expected move,
   near-the-money contracts with available greeks (each with its expiration), and descriptive
-  tags. `GET /api/terminal/options?underlying=...&expiration=YYYY-MM-DD` selects an expiry; the
-  Options view has an expiry picker filled from the `expirations` list. Crypto selects the OKX
-  expiry whose UTC date matches, else the nearest active expiry; malformed dates return HTTP 400.
+  tags. `GET /api/terminal/options?underlying=...&expiration=YYYY-MM-DD` selects an expiry and
+  accepts any valid US stock ticker, BTC-USD/ETH-USD, or an OCC option symbol; the Options view
+  has a free text underlying input with preset datalist suggestions and an expiry picker filled
+  from the `expirations` list. Crypto selects the OKX expiry whose UTC date matches, else the
+  nearest active expiry; malformed dates return HTTP 400.
   Crypto option open interest is not in the public summary feed, so crypto PCR uses volume.
 - Automation (`terminal/automation.py`): rules live in `automation_rules`; runs are appended to
   `automation_runs`. Kinds: `sniper_scan`, `options_scan`, `paper_cycle`, `daily_report`.
@@ -349,8 +357,16 @@ Module layout:
 - Sim order ticket (`terminal/ticket.py`): separate `sim-ticket` account ($100k). Market orders
   fill at ask (buy) or bid (sell) with configured costs (crypto: desk cost config; stocks/ETFs:
   0 bps fee, 2 bps slippage, square-root impact 5 bps coefficient capped at 30 bps). Marketable
-  limits fill at top of book capped by the limit; resting limits are recorded `open` and do not
-  auto-fill. Checks: cash, 25% max notional, $5 minimum notional, no oversell/no shorting, and
+  limits fill at top of book capped by the limit; resting limits are recorded `open`, do not
+  auto-fill, and can be cancelled with `cancel_ticket_order` (only `open` orders).
+  `close_ticket_position` submits a full-quantity simulated market sell through the same preview
+  and fill path. `ticket_portfolio` marks open positions at public quotes (cost-basis fallback
+  when no provider or quote is available) and returns `positions_value`, `equity`, `exposure`,
+  and `unrealized_pnl`; the Portfolio view shows a combined strategy + ticket topline (equity,
+  cash, exposure, open positions) and the Overview KPI strip shows the same combined equity,
+  exposure, and cash split. Both refresh after fills, cancels, and closes and on 20-30 s polling
+  while visible. Checks:
+  cash, 25% max notional, $5 minimum notional, no oversell/no shorting, and
   public price. Buy fees are added to position cost basis so realized PnL and cash reconcile on a
   round trip. `submit_ticket_order(...)` wraps preview, checks, fill, and ledger writes in one
   module lock (`_LEDGER_LOCK`) so manual and automated orders cannot race cash or positions. It

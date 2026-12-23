@@ -4,6 +4,8 @@
  *   1. Options expiry picker
  *   2. Automation new-rule form layout (including paper-order fields)
  *   3. Admin token wrong/reject then real-token/write flow
+ *   4. Any-ticker search, arbitrary options underlying, OCC option routing
+ *   5. Ticket topline equity/cash/exposure, close position, cancel open order
  *
  * Uses only Node built-ins, headless Chrome/Edge DevTools Protocol, and a local Python
  * server backed by tests/terminal_fakes.py. No network calls and no npm install needed.
@@ -516,6 +518,210 @@ async function runChecks(cdp, sessionId, baseUrl, token) {
   assert(afterScan.allowed === true, 'write access not allowed after scan refresh');
   assert(afterScan.scans > beforeScan.scans, `scan count did not increase (${beforeScan.scans} -> ${afterScan.scans})`);
   console.log(`PASS admin token accepted and scan write succeeded (scans ${beforeScan.scans} -> ${afterScan.scans})`);
+
+  // ---------------------------------------------------------------- 4. Arbitrary symbol and option lookup
+  await setViewport(1440);
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="markets"]').click(); return true; })()`);
+  await waitFor('markets view for search', `(() => TP.state.view === 'markets' && !!document.querySelector('#market-search-btn') && (TP.state.markets.quotes || []).length >= 2)()`, (v) => v === true, 15000);
+  await evaluate(`(() => {
+    const input = document.querySelector('#market-search');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, 'AMD');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('#market-search-btn').click();
+    return true;
+  })()`);
+  await waitFor(
+    'search results for AMD',
+    `(() => {
+      const rows = Array.from(document.querySelectorAll('#market-search-results [data-search-index]'));
+      return { count: rows.length, texts: rows.map((b) => b.innerText), hidden: document.querySelector('#market-search-results').hidden };
+    })()`,
+    (v) => v && v.count > 0 && v.hidden === false && v.texts.some((t) => t.includes('AMD')),
+    15000,
+  );
+  await evaluate(`(() => { document.querySelector('#market-search-results [data-search-index]').click(); return true; })()`);
+  const searched = await waitFor(
+    'AMD quote loaded',
+    `(() => {
+      const m = TP.state.markets || {};
+      return {
+        chartSymbol: m.chartSymbol,
+        quotes: (m.quotes || []).map((q) => q.symbol),
+        results: (m.searchResults || []).length,
+        toast: (document.querySelector('#toast') || {}).innerText || '',
+      };
+    })()`,
+    (v) => v && v.chartSymbol === 'AMD' && v.quotes.includes('AMD') && v.results === 0 && /AMD loaded/i.test(v.toast),
+    20000,
+  );
+  assert(searched.chartSymbol === 'AMD', 'AMD quote did not become the active chart symbol');
+  console.log('PASS arbitrary stock search loads AMD quote and chart');
+
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="options"]').click(); return true; })()`);
+  await waitFor('options view for arbitrary ticker', `(() => TP.state.view === 'options' && !!document.querySelector('#options-underlying'))()`, (v) => v === true, 10000);
+  await waitFor('existing options chain ready', `(() => !!(TP.state.options && TP.state.options.data && document.querySelector('#options-chain tbody tr')))()`, (v) => v === true, 15000);
+  await evaluate(`(() => {
+    const input = document.querySelector('#options-underlying');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, 'AMD');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  })()`);
+  const arbitraryChain = await waitFor(
+    'AMD option chain loaded',
+    `(() => {
+      const o = TP.state.options || {};
+      const d = o.data || {};
+      return {
+        current: o.current,
+        assetClass: d.asset_class,
+        underlying: d.underlying,
+        rows: document.querySelectorAll('#options-chain tbody tr').length,
+        meta: (document.querySelector('#options-meta') || {}).innerText || '',
+      };
+    })()`,
+    (v) => v && v.current === 'AMD' && v.assetClass === 'stock_option' && v.underlying === 'AMD' && v.rows > 0,
+    20000,
+  );
+  assert(/AMD/.test(arbitraryChain.meta), `options meta did not show AMD: ${arbitraryChain.meta}`);
+  console.log(`PASS arbitrary options underlying loads AMD chain (${arbitraryChain.rows} rows)`);
+
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="markets"]').click(); return true; })()`);
+  await waitFor('markets view for OCC search', `(() => TP.state.view === 'markets' && !!document.querySelector('#market-search-btn'))()`, (v) => v === true, 10000);
+  const occSymbol = 'AAPL270115C00200000';
+  await evaluate(`(() => {
+    const input = document.querySelector('#market-search');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, ${JSON.stringify(occSymbol)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('#market-search-btn').click();
+    return true;
+  })()`);
+  await waitFor(
+    'OCC search result',
+    `(() => {
+      const rows = Array.from(document.querySelectorAll('#market-search-results [data-search-index]'));
+      return { texts: rows.map((b) => b.innerText) };
+    })()`,
+    (v) => v && v.texts.some((t) => t.includes('AAPL') && t.includes('Option')),
+    15000,
+  );
+  await evaluate(`(() => { document.querySelector('#market-search-results [data-search-index]').click(); return true; })()`);
+  const occRouted = await waitFor(
+    'OCC option opens chain',
+    `(() => {
+      const o = TP.state.options || {};
+      const d = o.data || {};
+      return {
+        view: TP.state.view,
+        current: o.current,
+        underlying: d.underlying,
+        assetClass: d.asset_class,
+        rows: document.querySelectorAll('#options-chain tbody tr').length,
+      };
+    })()`,
+    (v) => v && v.view === 'options' && v.current === 'AAPL' && v.underlying === 'AAPL' && v.assetClass === 'stock_option' && v.rows > 0,
+    20000,
+  );
+  assert(occRouted.underlying === 'AAPL', 'OCC result did not open the AAPL option chain');
+  console.log('PASS OCC option symbol routes to AAPL option chain');
+
+  // ---------------------------------------------------------------- 5. Ticket topline, close and cancel
+  await evaluate(`(async () => {
+    document.querySelector('.nav-item[data-view="portfolio"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await TP.api('/api/terminal/ticket/order', { method: 'POST', body: {
+      asset_class: 'crypto', symbol: 'BTC/USDT', side: 'buy', order_type: 'market', quantity: 0.1,
+    } });
+    await TP.api('/api/terminal/ticket/order', { method: 'POST', body: {
+      asset_class: 'stock', symbol: 'AAPL', side: 'buy', order_type: 'limit', quantity: 1, limit_price: 50.0,
+    } });
+    await TP.loadPortfolio();
+    return true;
+  })()`);
+  const ticketTopline = await waitFor(
+    'ticket portfolio topline',
+    `(() => {
+      const pf = TP.state.portfolio || {};
+      const tk = pf.ticket || {};
+      return {
+        view: TP.state.view,
+        cash: tk.cash,
+        equity: tk.equity,
+        exposure: tk.exposure,
+        positionsValue: tk.positions_value,
+        positions: (tk.positions || []).length,
+        openOrders: tk.open_orders,
+        topText: (document.querySelector('#pf-topline') || {}).innerText || '',
+        closeButtons: document.querySelectorAll('#pf-ticket-positions [data-ticket-close]').length,
+        cancelButtons: document.querySelectorAll('#pf-ticket-orders [data-ticket-cancel]').length,
+        ticketCards: (document.querySelector('#pf-ticket-cards') || {}).innerText || '',
+      };
+    })()`,
+    (v) => v && v.view === 'portfolio' && v.positions === 1 && v.openOrders === 1 && v.closeButtons === 1 && v.cancelButtons === 1 && /paper equity/i.test(v.topText) && /exposure/i.test(v.topText) && /ticket equity/i.test(v.ticketCards),
+    20000,
+  );
+  assert(ticketTopline.equity > 0 && ticketTopline.positionsValue > 0 && ticketTopline.exposure > 0, `ticket topline values missing: ${JSON.stringify(ticketTopline)}`);
+  assert(/cash/i.test(ticketTopline.topText), 'topline has no cash tile');
+  console.log(`PASS paper topline shows equity ${ticketTopline.equity}, cash ${ticketTopline.cash}, exposure ${ticketTopline.exposure}`);
+
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="overview"]').click(); return true; })()`);
+  const overviewTopline = await waitFor(
+    'overview combined topline',
+    `(() => ({
+      view: TP.state.view,
+      equity: (document.querySelector('#ov-equity') || {}).innerText || '',
+      equitySub: (document.querySelector('#ov-equity-sub') || {}).innerText || '',
+      exposureSub: (document.querySelector('#ov-exposure-sub') || {}).innerText || '',
+    }))()`,
+    (v) => v && v.view === 'overview' && /ticket/i.test(v.equitySub) && /99,999/.test(v.equitySub) && /99,999/.test(v.equity) && /cash/i.test(v.exposureSub),
+    20000,
+  );
+  assert(/strategy/i.test(overviewTopline.equitySub), `overview equity sub missing strategy split: ${overviewTopline.equitySub}`);
+  console.log(`PASS overview topline reflects ticket fill (${overviewTopline.equity} · ${overviewTopline.equitySub})`);
+
+  await evaluate(`(() => { document.querySelector('.nav-item[data-view="portfolio"]').click(); return true; })()`);
+  await waitFor('portfolio view after overview', `(() => TP.state.view === 'portfolio' && document.querySelectorAll('#pf-ticket-positions [data-ticket-close]').length === 1)()`, (v) => v === true, 15000);
+  await evaluate(`(() => {
+    window.confirm = () => true;
+    document.querySelector('#pf-ticket-positions [data-ticket-close]').click();
+    return true;
+  })()`);
+  const closedUi = await waitFor(
+    'ticket position closed in UI',
+    `(() => {
+      const tk = ((TP.state.portfolio || {}).ticket) || {};
+      return {
+        positions: (tk.positions || []).length,
+        exposure: tk.exposure,
+        cash: tk.cash,
+        closeButtons: document.querySelectorAll('#pf-ticket-positions [data-ticket-close]').length,
+        cancelButtons: document.querySelectorAll('#pf-ticket-orders [data-ticket-cancel]').length,
+        toast: (document.querySelector('#toast') || {}).innerText || '',
+      };
+    })()`,
+    (v) => v && v.positions === 0 && v.exposure === 0 && v.closeButtons === 0 && v.cash > ticketTopline.cash,
+    20000,
+  );
+  assert(closedUi.cancelButtons === 1, 'open order cancel button missing after closing position');
+  await evaluate(`(() => { document.querySelector('#pf-ticket-orders [data-ticket-cancel]').click(); return true; })()`);
+  const cancelledUi = await waitFor(
+    'ticket open order cancelled in UI',
+    `(() => {
+      const tk = ((TP.state.portfolio || {}).ticket) || {};
+      return {
+        openOrders: tk.open_orders,
+        cancelButtons: document.querySelectorAll('#pf-ticket-orders [data-ticket-cancel]').length,
+        ordersText: (document.querySelector('#pf-ticket-orders') || {}).innerText || '',
+      };
+    })()`,
+    (v) => v && v.openOrders === 0 && v.cancelButtons === 0 && /cancelled/i.test(v.ordersText),
+    20000,
+  );
+  assert(cancelledUi.openOrders === 0, 'cancelled order still counted as open');
+  console.log('PASS ticket close position and cancel resting order from UI');
 
   assert(exceptions.length === 0, `uncaught browser exceptions: ${exceptions.slice(0, 3).join(' | ')}`);
   console.log('PASS no uncaught browser exceptions');

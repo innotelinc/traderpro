@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,7 @@ UNDERLYING_BY_SYMBOL: dict[str, Instrument] = {
 STOCK_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 CRYPTO_SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,12}/[A-Z]{2,6}$")
 OPTION_OCC_RE = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
+OPTION_OCC_PARTS_RE = re.compile(r"^([A-Z]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})$")
 
 
 def normalize_crypto_symbol(symbol: str) -> str:
@@ -89,7 +91,10 @@ def get_instrument(symbol: str, asset_class: str | None = None) -> Instrument | 
     cls = (asset_class or "").lower()
     raw = str(symbol or "").strip().upper()
     if cls in {"crypto", ""}:
-        inst = CRYPTO_BY_SYMBOL.get(normalize_crypto_symbol(raw))
+        norm = normalize_crypto_symbol(raw)
+        inst = CRYPTO_BY_SYMBOL.get(norm)
+        if inst is None and norm.endswith("/USD"):
+            inst = CRYPTO_BY_SYMBOL.get(norm[:-4] + "/USDT")
         if inst is not None:
             return inst
         if cls == "crypto":
@@ -101,6 +106,27 @@ def get_instrument(symbol: str, asset_class: str | None = None) -> Instrument | 
         if cls in {"stock", "etf"} or STOCK_SYMBOL_RE.fullmatch(raw):
             return Instrument(raw, cls or "stock", raw, raw, "yahoo")
     return None
+
+
+def parse_option_occ(symbol: str) -> dict[str, object] | None:
+    """Parse an OCC option symbol like AAPL270115C00200000 into its parts."""
+    raw = str(symbol or "").strip().upper().replace(" ", "")
+    match = OPTION_OCC_PARTS_RE.fullmatch(raw)
+    if match is None:
+        return None
+    root, yy, mm, dd, right, strike_raw = match.groups()
+    expiration = f"20{yy}-{mm}-{dd}"
+    try:
+        datetime.strptime(expiration, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return {
+        "symbol": raw,
+        "underlying": root,
+        "expiration": expiration,
+        "right": "call" if right == "C" else "put",
+        "strike": round(int(strike_raw) / 1000.0, 3),
+    }
 
 
 def crypto_option_spot_symbol(underlying: str) -> str:
@@ -168,4 +194,5 @@ __all__ = [
     "is_option_asset_class",
     "normalize_crypto_symbol",
     "option_underlyings_for_scan",
+    "parse_option_occ",
 ]

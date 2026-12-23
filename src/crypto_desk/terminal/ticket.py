@@ -453,37 +453,137 @@ def automation_orders_since(db: Database, since_ms: int, *, rule_id: str | None 
     return {"count": count, "debit": round(debit, 6)}
 
 
-def ticket_portfolio(db: Database, *, order_limit: int = 25) -> dict[str, Any]:
+def _market_price(providers: Any, asset_class: str, symbol: str) -> tuple[float | None, str]:
+    """Return a public mark for a ticket position, or None when no fresh quote is available."""
+    if providers is None:
+        return None, "cost_basis"
+    try:
+        quote = providers.quote_for(asset_class, symbol)
+    except Exception:  # noqa: BLE001 - a missing quote must not hide the ticket ledger
+        return None, "cost_basis"
+    price = _num(quote.get("price"))
+    if price is None or price <= 0:
+        bid, ask = _num(quote.get("bid")), _num(quote.get("ask"))
+        if bid is not None and ask is not None and bid > 0 and ask >= bid:
+            price = 0.5 * (bid + ask)
+    if price is None or price <= 0:
+        return None, "cost_basis"
+    return float(price), str(quote.get("source") or "public")
+
+
+def cancel_ticket_order(db: Database, order_id: str, *, providers: Any = None) -> dict[str, Any]:
+    """Cancel one open resting limit order. Filled or already-cancelled orders are rejected."""
+    oid = str(order_id or "").strip()
+    if not oid:
+        raise ValueError("order_id is required")
+    with _LEDGER_LOCK:
+        frame = db.query(
+            "SELECT * FROM ticket_orders WHERE account_id = ? AND order_id = ?", [TICKET_ACCOUNT_ID, oid]
+        )
+        if frame.empty:
+            raise ValueError("ticket order not found")
+        row = frame.iloc[0].to_dict()
+        if str(row.get("status") or "").lower() != "open":
+            raise ValueError(f"only open orders can be cancelled (status: {row.get('status')})")
+        meta = _parse_order_row(row).get("meta") or {}
+        meta["cancelled_at"] = int(utc_now_ms())
+        db.execute(
+            "UPDATE ticket_orders SET status = ?, meta_json = ? WHERE account_id = ? AND order_id = ?",
+            ["cancelled", json_dumps(meta), TICKET_ACCOUNT_ID, oid],
+        )
+    return {
+        "cancelled": True, "order_id": oid, "message": "Resting limit order cancelled.",
+        "ticket": ticket_portfolio(db, order_limit=30, providers=providers),
+    }
+
+
+def close_ticket_position(
+    settings: Settings, db: Database, providers: Any, symbol: str,
+) -> dict[str, Any]:
+    """Close one open ticket position with a simulated market sell for the full quantity."""
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        raise ValueError("symbol is required")
+    with _LEDGER_LOCK:
+        frame = db.query(
+            "SELECT * FROM ticket_positions WHERE account_id = ? AND symbol = ?", [TICKET_ACCOUNT_ID, sym]
+        )
+        if frame.empty:
+            raise ValueError(f"no open ticket position for {sym}")
+        pos = frame.iloc[0].to_dict()
+        qty = float(pos.get("quantity") or 0.0)
+        if qty <= EPS:
+            raise ValueError(f"no open ticket position for {sym}")
+        result = submit_ticket_order(settings, db, providers, {
+            "asset_class": pos.get("asset_class"), "symbol": sym, "side": "sell",
+            "order_type": "market", "quantity": qty,
+        })
+    fill_price = (result.get("preview") or {}).get("fill_price")
+    result["message"] = f"Closed ticket position {sym}: simulated sell {qty:,.8g} filled at {float(fill_price or 0.0):,.6g}."
+    result["ticket"] = ticket_portfolio(db, order_limit=30, providers=providers)
+    return result
+
+
+def ticket_portfolio(db: Database, *, order_limit: int = 25, providers: Any = None) -> dict[str, Any]:
     frame = db.query("SELECT * FROM ticket_accounts WHERE account_id = ?", [TICKET_ACCOUNT_ID])
     if frame.empty:
         return {"exists": False, "account_id": TICKET_ACCOUNT_ID, "positions": [], "orders": [], "cashflow": {}}
     account = frame.iloc[0].to_dict()
-    positions = db.query(
+    raw_positions = db.query(
         "SELECT * FROM ticket_positions WHERE account_id = ? ORDER BY symbol", [TICKET_ACCOUNT_ID]
     ).to_dict(orient="records")
+    positions: list[dict[str, Any]] = []
+    positions_cost_basis = 0.0
+    positions_value = 0.0
+    for item in raw_positions:
+        pos = dict(item)
+        qty = float(pos.get("quantity") or 0.0)
+        avg = float(pos.get("avg_entry_price") or 0.0)
+        cost = qty * avg
+        mark, mark_source = _market_price(providers, str(pos.get("asset_class") or "stock"), str(pos.get("symbol") or ""))
+        if mark is None:
+            mark = avg
+        market_value = qty * mark
+        pos.update({
+            "cost_basis": cost, "market_price": mark, "market_value": market_value,
+            "unrealized_pnl": market_value - cost, "mark_source": mark_source,
+        })
+        positions.append(pos)
+        positions_cost_basis += cost
+        positions_value += market_value
     orders_frame = db.query(
         "SELECT * FROM ticket_orders WHERE account_id = ? ORDER BY ts DESC, order_id DESC LIMIT ?",
         [TICKET_ACCOUNT_ID, int(order_limit)],
     )
     orders = [_parse_order_row(r) for r in orders_frame.to_dict(orient="records")]
+    open_orders = int(db.scalar(
+        "SELECT COUNT(*) FROM ticket_orders WHERE account_id = ? AND status = 'open'", [TICKET_ACCOUNT_ID]
+    ) or 0)
     filled = db.query("SELECT side, notional, fee, realized_pnl FROM ticket_orders WHERE account_id = ? AND status = 'filled'", [TICKET_ACCOUNT_ID])
     fees_paid = float(filled["fee"].astype(float).sum()) if not filled.empty else 0.0
     realized_pnl = float(filled["realized_pnl"].astype(float).sum()) if not filled.empty else 0.0
     buys = float(filled.loc[filled["side"] == "buy", "notional"].astype(float).sum()) if not filled.empty else 0.0
     sells = float(filled.loc[filled["side"] == "sell", "notional"].astype(float).sum()) if not filled.empty else 0.0
-    cost_basis = sum(float(p["quantity"]) * float(p["avg_entry_price"]) for p in positions)
     starting_cash = float(account["starting_cash"])
     cash = float(account["cash"])
+    equity_at_cost = cash + positions_cost_basis
+    equity = cash + positions_value
+    exposure = (positions_value / equity) if equity > 0 else 0.0
     return {
         "exists": True,
         "account_id": TICKET_ACCOUNT_ID,
         "starting_cash": starting_cash,
         "cash": cash,
-        "positions_cost_basis": cost_basis,
-        "equity_at_cost": cash + cost_basis,
+        "positions_cost_basis": positions_cost_basis,
+        "positions_value": positions_value,
+        "equity_at_cost": equity_at_cost,
+        "equity": equity,
+        "exposure": exposure,
+        "unrealized_pnl": positions_value - positions_cost_basis,
+        "open_positions": len(positions),
         "positions": positions,
         "orders": orders,
-        "open_orders": sum(1 for o in orders if o.get("status") == "open"),
+        "open_orders": open_orders,
         "cashflow": {
             "starting_cash": starting_cash,
             "buy_notional": buys,
@@ -492,8 +592,12 @@ def ticket_portfolio(db: Database, *, order_limit: int = 25) -> dict[str, Any]:
             "realized_pnl": realized_pnl,
             "net_trade_cash": sells - buys - fees_paid,
             "cash": cash,
-            "positions_cost_basis": cost_basis,
-            "equity_at_cost": cash + cost_basis,
+            "positions_cost_basis": positions_cost_basis,
+            "positions_value": positions_value,
+            "equity_at_cost": equity_at_cost,
+            "equity": equity,
+            "exposure": exposure,
+            "unrealized_pnl": positions_value - positions_cost_basis,
         },
     }
 
@@ -507,6 +611,8 @@ __all__ = [
     "TICKET_ASSET_CLASSES",
     "TICKET_STARTING_CASH",
     "automation_orders_since",
+    "cancel_ticket_order",
+    "close_ticket_position",
     "ensure_ticket_account",
     "preview_ticket",
     "submit_ticket_order",
