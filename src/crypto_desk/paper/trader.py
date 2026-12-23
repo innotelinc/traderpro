@@ -22,7 +22,8 @@ from ..strategies.ml import (
     load_ml_model,
     ml_artifact_problem,
     ml_model_id_from_validation,
-    predict_ml_signals,
+    predict_ml_proba,
+    probabilities_to_target,
 )
 from ..strategies.registry import get_spec
 from ..strategies.specs import StrategySpec
@@ -32,6 +33,35 @@ from .broker import PaperBroker
 
 EPS = 1e-12
 WEIGHT_TOLERANCE = 0.01
+
+
+def _finite_float(value: Any) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _signal_block_reason(
+    template: str, signal: float, detail: dict[str, Any]
+) -> str | None:
+    """Explain why a validated strategy does not request a long position now."""
+    if signal >= 0.5:
+        return None
+    if template == "ml_logistic":
+        prob = detail.get("ml_probability")
+        threshold = detail.get("ml_probability_threshold")
+        if prob is None:
+            return "ML probability unavailable on latest bar"
+        return f"ML probability {prob:.3f} is below threshold {float(threshold):.2f}"
+    if template == "funding_contrarian":
+        z = detail.get("funding_z")
+        threshold = detail.get("funding_z_threshold")
+        if z is None:
+            return "funding z-score unavailable on latest bar"
+        return f"funding z-score {z:.3f} is not below -{float(threshold):.2f}"
+    return "signal is 0 on the latest closed bar"
 
 PAPER_ORDER_COLUMNS = [
     "order_id", "account_id", "ts", "symbol", "side", "quantity", "requested_quantity", "status",
@@ -166,7 +196,7 @@ class PaperTrader:
         self._owns_client = False
         self.notifier = notifier
         self._frame_cache: dict[str, tuple[int, pd.DataFrame]] = {}
-        self._signal_cache: dict[tuple[str, str, int, str], float] = {}
+        self._signal_cache: dict[tuple[str, str, int, str], dict[str, Any]] = {}
 
     def close(self) -> None:
         if self._owns_client and self.market_client is not None:
@@ -351,6 +381,7 @@ class PaperTrader:
                 signal_details[symbol] = {
                     "strategy_id": None, "validation_id": None, "signal": 0.0,
                     "signal_ts": None, "bar_close_ts": None, "bar_age_seconds": None,
+                    "block_reason": "no validated strategy for this symbol",
                 }
                 continue
             frame = self._frame(symbol)
@@ -359,6 +390,7 @@ class PaperTrader:
                     "strategy_id": spec.strategy_id, "validation_id": (meta or {}).get("validation_id"),
                     "signal": 0.0, "signal_ts": None, "bar_close_ts": None, "bar_age_seconds": None,
                     "error": "no stored candles",
+                    "block_reason": "no stored candles",
                 }
                 bar_ages.append(float(self.policy.max_bar_age_seconds) + 1.0)
                 continue
@@ -389,6 +421,7 @@ class PaperTrader:
                         "bar_close_ts": last_ts + tf_ms,
                         "bar_age_seconds": None,
                         "error": artifact_error,
+                        "block_reason": artifact_error,
                     }
                     # Block orders until the eligibility artifact problem is fixed.
                     bar_ages.append(float(self.policy.max_bar_age_seconds) + 1.0)
@@ -396,12 +429,30 @@ class PaperTrader:
             cache_key = (symbol, spec.strategy_id, last_ts, ml_model_id or "")
             if cache_key not in self._signal_cache:
                 try:
+                    metric_detail: dict[str, Any] = {}
                     if model_artifact is not None:
-                        sig_series = predict_ml_signals(
-                            frame, model_artifact["model"], float(spec.params.get("prob_threshold", 0.5))
+                        model = model_artifact["model"]
+                        proba = predict_ml_proba(frame, model)
+                        latest_prob = _finite_float(proba[-1]) if len(proba) else None
+                        threshold = float(spec.params.get("prob_threshold", 0.5))
+                        hold_bars = int(
+                            model.hyperparams.get("hold_bars", model.hyperparams.get("horizon", 1))
                         )
+                        target = probabilities_to_target(proba, threshold, hold_bars)
+                        sig_series = pd.Series(target, index=frame.index)
+                        metric_detail = {
+                            "ml_probability": latest_prob,
+                            "ml_probability_threshold": threshold,
+                        }
                     else:
                         sig_series = generate_signals(frame, spec)
+                        if spec.template == "funding_contrarian":
+                            window = int(spec.params.get("funding_window", 168))
+                            metric_detail = {
+                                "funding_z": _finite_float(last.get(f"funding_z_{window}")),
+                                "funding_z_window": window,
+                                "funding_z_threshold": float(spec.params.get("z_threshold", 2.0)),
+                            }
                 except Exception as exc:  # noqa: BLE001 - artifact failure must block, not crash the cycle
                     if not is_ml_template(spec.template):
                         raise
@@ -415,11 +466,16 @@ class PaperTrader:
                         "bar_close_ts": last_ts + tf_ms,
                         "bar_age_seconds": None,
                         "error": f"ML prediction failed: {type(exc).__name__}: {exc}",
+                        "block_reason": f"ML prediction failed: {type(exc).__name__}: {exc}",
                     }
                     bar_ages.append(float(self.policy.max_bar_age_seconds) + 1.0)
                     continue
-                self._signal_cache[cache_key] = 1.0 if float(sig_series.iloc[-1]) >= 0.5 else 0.0
-            signal = self._signal_cache[cache_key]
+                self._signal_cache[cache_key] = {
+                    "signal": 1.0 if float(sig_series.iloc[-1]) >= 0.5 else 0.0,
+                    **metric_detail,
+                }
+            cached_signal = self._signal_cache[cache_key]
+            signal = float(cached_signal["signal"])
             close_ts = last_ts + tf_ms
             age = max(0.0, (now - close_ts) / 1000.0)
             bar_ages.append(age)
@@ -430,6 +486,7 @@ class PaperTrader:
             reference_qv[symbol] = qv if qv > 0 else None
             signal_details[symbol] = {
                 "strategy_id": spec.strategy_id,
+                "template": spec.template,
                 "validation_id": (meta or {}).get("validation_id"),
                 "source": (meta or {}).get("source"),
                 "ml_model_id": ml_model_id,
@@ -438,6 +495,8 @@ class PaperTrader:
                 "bar_close_ts": close_ts,
                 "bar_age_seconds": age,
                 "close": float(last["close"]),
+                **{k: v for k, v in cached_signal.items() if k != "signal"},
+                "block_reason": _signal_block_reason(spec.template, signal, cached_signal),
             }
 
         bar_age_seconds = max(bar_ages) if bar_ages else 0.0

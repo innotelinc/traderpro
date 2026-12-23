@@ -77,6 +77,16 @@ def run_paper_loop(
             finally:
                 trader.close()
 
+            # Keep the dashboard report current even when the daily scheduler is off.
+            try:
+                report = generate_daily_report(settings, db, policy=policy)
+                log(
+                    f"paper loop report @ {iso_utc(utc_now_ms())}: date={report['report_date']} "
+                    f"sections={report['n_sections']} path={report['path']}"
+                )
+            except Exception as exc:  # noqa: BLE001 - report failure must not stop the loop
+                log(f"paper loop report failed: {type(exc).__name__}: {exc}")
+
             if remaining is not None:
                 remaining -= 1
                 if remaining <= 0:

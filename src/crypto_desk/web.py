@@ -139,6 +139,7 @@ def build_status(settings: Settings, db: Database) -> dict[str, Any]:
             "n_sections": int(r["n_sections"] or 0),
             "created_at": _iso(r["created_at"]),
         }
+
     return {
         "service": "traderpro",
         "mode": "research_and_paper_only",
@@ -157,7 +158,78 @@ def build_status(settings: Settings, db: Database) -> dict[str, Any]:
         "ml_models": int(counts["ml_models"] or 0),
         "experiments": int(counts["experiments"] or 0),
         "paper": paper,
+        "latest_paper_cycle": _latest_paper_cycle(db),
         "latest_report": latest_report,
+    }
+
+
+def _latest_paper_cycle(db: Database) -> dict[str, Any] | None:
+    """Return the latest paper cycle signals and risk block reasons from stored rows."""
+    frame = db.query(
+        "SELECT experiment_id, created_at, config_json FROM experiments "
+        "WHERE kind = 'paper' ORDER BY created_at DESC, experiment_id DESC LIMIT 1"
+    )
+    if frame.empty:
+        return None
+    row = frame.iloc[0].to_dict()
+    try:
+        config = json.loads(row.get("config_json") or "{}")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        config = {}
+    decision_id = config.get("decision_id")
+    risk_row: dict[str, Any] = {}
+    if decision_id:
+        dec = db.query(
+            "SELECT approved, halted, new_entries_allowed, reasons_json, desired_weights_json, "
+            "approved_weights_json FROM risk_decisions WHERE decision_id = ?",
+            [decision_id],
+        )
+        if not dec.empty:
+            risk_row = dec.iloc[0].to_dict()
+    reasons = risk_row.get("reasons_json") or "[]"
+    try:
+        risk_reasons = json.loads(reasons) if isinstance(reasons, str) else list(reasons)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        risk_reasons = []
+
+    def _weights(raw_key: str, fallback: dict[str, Any]) -> dict[str, float]:
+        raw = risk_row.get(raw_key)
+        if raw:
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else raw
+                return {str(k): float(v) for k, v in dict(data).items()}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+        return {str(k): float(v) for k, v in dict(fallback or {}).items()}
+
+    signals: dict[str, Any] = {}
+    for symbol, detail in sorted(dict(config.get("signals") or {}).items()):
+        if not isinstance(detail, dict):
+            continue
+        item = dict(detail)
+        item["signal_ts"] = _iso(item.get("signal_ts"))
+        item["bar_close_ts"] = _iso(item.get("bar_close_ts"))
+        item["signal"] = _num(item.get("signal"))
+        for key in (
+            "bar_age_seconds", "ml_probability", "ml_probability_threshold",
+            "funding_z", "funding_z_window", "funding_z_threshold", "close",
+        ):
+            if key in item:
+                item[key] = _num(item.get(key))
+        signals[str(symbol)] = item
+    return {
+        "ts": _iso(row.get("created_at")),
+        "experiment_id": row.get("experiment_id"),
+        "decision_id": decision_id,
+        "approved": bool(risk_row.get("approved")) if risk_row else None,
+        "halted": bool(risk_row.get("halted")) if risk_row else None,
+        "new_entries_allowed": bool(risk_row.get("new_entries_allowed")) if risk_row else None,
+        "risk_reasons": risk_reasons,
+        "quote_age_seconds": _num(config.get("quote_age_seconds")),
+        "bar_age_seconds": _num(config.get("bar_age_seconds")),
+        "desired_weights": _weights("desired_weights_json", config.get("desired_weights") or {}),
+        "approved_weights": _weights("approved_weights_json", config.get("approved_weights") or {}),
+        "signals": signals,
     }
 
 

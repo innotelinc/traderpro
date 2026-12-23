@@ -125,7 +125,9 @@ Expected: `/healthz` returns `{"service":"traderpro","status":"ok",...}`; `/api/
 returns HTTP 200 with `mode: "research_and_paper_only"` and `safety` text; `/` returns 200
 HTML; `/report` returns 200 Markdown. Coolify should show `running:healthy`. After the first
 ML-enabled pipeline completes, `/api/status` shows stored `ml_models` and latest validations
-for both `rule` and `ml` families.
+for both `rule` and `ml` families. It also shows `latest_paper_cycle` with each validated
+strategy's signal, metric values (funding z-score or ML probability), and block reasons.
+The paper loop regenerates the daily report each cycle, so `/report` has the current date.
 
 ## 7. Safety boundary in production
 
