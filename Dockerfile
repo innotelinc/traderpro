@@ -1,4 +1,8 @@
-FROM python:3.12-slim
+# Pull the base image from Google's Docker Hub mirror. Anonymous Docker Hub pulls are
+# rate-limited and return HTTP 429 during Coolify rebuilds; cached mirror pulls do not
+# count against that limit. See "Docker Hub rate limit and the base image" in
+# docs/DEPLOYMENT.md.
+FROM mirror.gcr.io/library/python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

@@ -118,6 +118,41 @@ Use a GitHub PAT or SSH key with `repo` access for pushes. Do not commit tokens.
 8. Deploy and watch logs for `Continuous paper loop started` and `TraderPro Terminal:
    http://...`. Check `http://192.168.1.85:8797/healthz` and the public URL.
 
+### Docker Hub rate limit and the base image
+
+The `Dockerfile` starts with `FROM mirror.gcr.io/library/python:3.12-slim`, not
+`FROM python:3.12-slim`. Keep the `mirror.gcr.io/library/` prefix on the base image.
+
+Cause of the failed builds on 2026-12-24: Docker Hub rate-limits anonymous image pulls
+per public IPv4 address (documented as 100 pulls per 6 hours; 200 for a signed-in free
+account). A normal Coolify build uses the base image that is already on the server, so
+it passed. A forced rebuild (Coolify **Force rebuild**, or the API with `force=true`)
+passes `--no-cache` and asks Docker Hub again for the `library/python:3.12-slim`
+manifest from the host's shared public IP. When that IP was over the limit, the build
+failed with
+`unexpected status from HEAD request to https://registry-1.docker.io/v2/library/python/manifests/3.12-slim: 429 Too Many Requests`
+(Coolify deployments `oysbejpjym47lpewhbpiexrz`, `qhp0rz8ffsryhmhitsb1x5rv`, and
+`kifhec0csmsqypu3ewhzqqmt`).
+
+`mirror.gcr.io` is Google's mirror (pull-through cache) of Docker Hub official images.
+On 2026-12-24 it served the same multi-arch index digest as Docker Hub
+(`sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76`) and all
+layers of the `linux/amd64` image. Cached pulls from the mirror do not count against
+Docker Hub pull limits. Cached and no-cache builds both use it. The `apt-get` and
+`pip install` steps use Debian and PyPI, not Docker Hub.
+
+If the mirror stops serving the tag (Google keeps frequently pulled images only),
+check the tag before changing the `FROM` line. Use a mirrored digest or another
+registry that is not rate-limited. As an optional server-level fallback, add a Docker
+Hub account in Coolify under **Registries** (or **Servers > localhost > Registries**).
+Coolify then runs `docker login` for the server user, and the authenticated quota
+applies to Docker Hub pulls from that server. The Python base image does not need
+this login.
+
+To verify, start a deploy or a **Force rebuild** and check the build log: it should
+pull `mirror.gcr.io/library/python:3.12-slim` and show no `429` error. Then run the
+read-only smoke gate from section 6.
+
 ## 4. Nginx Proxy Manager
 
 Create or verify this proxy host in NPM (`https://proxy.innotel.us`):
