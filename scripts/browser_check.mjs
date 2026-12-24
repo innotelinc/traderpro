@@ -147,6 +147,7 @@ async function startCheckServer(tempRoot, token) {
   child.stderr.on('data', (chunk) => { stderr += String(chunk); });
   const info = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
+      killTree(child);
       reject(new Error(`Check server did not start in time. stderr: ${stderr.slice(-1200)}`));
     }, 25000);
     let buffer = '';
