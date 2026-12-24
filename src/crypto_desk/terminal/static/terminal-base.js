@@ -186,6 +186,16 @@
   }
   TP.fmtDate = fmtDate;
 
+  // Option expiries are calendar dates, not instants. The server sends stock expiries as
+  // midnight UTC (or a UTC instant on the expiry date), so format them in UTC; a local-time
+  // format moves the date one day back for viewers west of UTC.
+  function fmtDateUTC(value) {
+    const d = toDate(value);
+    if (!d) return '—';
+    return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate());
+  }
+  TP.fmtDateUTC = fmtDateUTC;
+
   function safeUrl(value) {
     const s = String(value || '');
     return /^https?:\/\//i.test(s) ? s : null;

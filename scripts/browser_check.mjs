@@ -292,6 +292,9 @@ async function runChecks(cdp, sessionId, baseUrl, token) {
 
   await send('Runtime.enable');
   await send('Page.enable');
+  // Run as a viewer west of UTC so date-only values such as option expiries must be shown
+  // from their UTC date; local-time formatting would shift midnight-UTC expiries back a day.
+  await send('Emulation.setTimezoneOverride', { timezoneId: 'America/New_York' });
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
   await send('Page.navigate', { url: `${baseUrl}/#options` });
   await waitFor('terminal boot', `(() => !!(window.TP && TP.state && TP.state.summary && document.readyState === 'complete'))()`, (v) => v === true, 20000);
@@ -309,14 +312,19 @@ async function runChecks(cdp, sessionId, baseUrl, token) {
         dates,
         value: sel.value,
         meta: (document.querySelector('#options-meta') || {}).innerText || '',
-        dataDate: d && d.expiration ? TP.fmtDate(d.expiration) : null,
+        dataDate: d && d.expiration ? new Date(d.expiration).toISOString().slice(0, 10) : null,
+        expiryDates: ((d && d.expirations) || []).map((ts) => new Date(ts).toISOString().slice(0, 10)),
+        tzOffset: new Date(0).getTimezoneOffset(),
         dte: d ? d.dte : null,
       };
     })()`,
     (v) => v && v.dates.length >= 2 && v.value && v.dataDate,
     20000,
   );
+  assert(initial.tzOffset === 300, `browser check expected the America/New_York timezone, got UTC offset ${initial.tzOffset}`);
   assert(initial.dates.includes(initial.value), `initial expiry ${initial.value} is not in picker choices ${JSON.stringify(initial.dates)}`);
+  assert(initial.value === initial.dataDate, `default expiry ${initial.value} does not match the server UTC expiry date ${initial.dataDate}`);
+  assert(initial.dates.every((d) => initial.expiryDates.includes(d)), `picker dates ${JSON.stringify(initial.dates)} do not match the server UTC expiry dates ${JSON.stringify(initial.expiryDates)}`);
   const targetDate = initial.dates.find((d) => d !== initial.value);
   assert(Boolean(targetDate), 'no second expiry date available');
   await evaluate(`(() => {
@@ -335,7 +343,7 @@ async function runChecks(cdp, sessionId, baseUrl, token) {
       return {
         value: sel ? sel.value : null,
         exp: TP.state.options ? TP.state.options.expiration : null,
-        dataDate: d && d.expiration ? TP.fmtDate(d.expiration) : null,
+        dataDate: d && d.expiration ? new Date(d.expiration).toISOString().slice(0, 10) : null,
         dte: d ? d.dte : null,
         meta: (document.querySelector('#options-meta') || {}).innerText || '',
         rows: document.querySelectorAll('#options-chain tbody tr').length,
@@ -348,7 +356,7 @@ async function runChecks(cdp, sessionId, baseUrl, token) {
   assert(selected.dates.includes(targetDate), 'selected expiry disappeared from picker choices');
   assert(Number(selected.dte) > Number(initial.dte), `DTE did not increase after selecting a later expiry (${initial.dte} -> ${selected.dte})`);
   assert(/Expiry\s+\d{4}-\d{2}-\d{2}/i.test(selected.meta), `options meta did not show selected expiry: ${selected.meta}`);
-  console.log(`PASS options expiry picker (${initial.value} DTE ${initial.dte} -> ${targetDate} DTE ${selected.dte}; ${selected.rows} contract rows)`);
+  console.log(`PASS options expiry picker in America/New_York shows UTC expiry dates (${initial.value} DTE ${initial.dte} -> ${targetDate} DTE ${selected.dte}; ${selected.rows} contract rows)`);
 
   // ---------------------------------------------------------------- 2. Automation form layout
   await setViewport(1440);

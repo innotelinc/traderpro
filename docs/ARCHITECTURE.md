@@ -316,8 +316,11 @@ Module layout:
   tags. `GET /api/terminal/options?underlying=...&expiration=YYYY-MM-DD` selects an expiry and
   accepts any valid US stock ticker, BTC-USD/ETH-USD, or an OCC option symbol; the Options view
   has a free text underlying input with preset datalist suggestions and an expiry picker filled
-  from the `expirations` list. Crypto selects the OKX expiry whose UTC date matches, else the
-  nearest active expiry; malformed dates return HTTP 400.
+  from the `expirations` list. Expiry dates display in UTC (`fmtDateUTC`): stock `expirations`
+  entries are midnight UTC and contract expirations are UTC instants on the expiry date, so
+  local-time formatting showed the previous day west of UTC.
+  Crypto selects the OKX expiry whose UTC date matches, else the nearest active expiry;
+  malformed dates return HTTP 400.
   Crypto option open interest is not in the public summary feed, so crypto PCR uses volume.
 - Automation (`terminal/automation.py`): rules live in `automation_rules`; runs are appended to
   `automation_runs`. Kinds: `sniper_scan`, `options_scan`, `paper_cycle`, `daily_report`.

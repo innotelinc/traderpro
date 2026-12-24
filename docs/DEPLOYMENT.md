@@ -195,8 +195,10 @@ Run the offline UI browser check before deploy: `node scripts/browser_check.mjs`
 and Chrome or Edge; it starts a temporary local server with fake providers and checks the
 Options expiry picker, Automation paper-order form layout, admin token flow, walk-forward
 Research Lab gates and paper promotion, read-only Live/Portfolio reconciliation, option
-affordability prefill, and mobile layout). GitHub Actions runs the tests, JS checks, browser
-check, and a local deploy smoke on every push/PR.
+affordability prefill, and mobile layout; the browser check uses the America/New_York time zone,
+so option expiry dates must show their UTC date). GitHub Actions runs the tests, JS checks,
+browser check, local deploy smoke, and a Docker image build on every push/PR; the image build
+also checks that the `mirror.gcr.io` base image pulls.
 
 After the Coolify redeploy finishes, run the read-only post-deploy smoke gate:
 

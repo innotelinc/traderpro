@@ -4,7 +4,7 @@
   const TP = window.TP;
   const {
     $, $$, esc, num, api, toast, state, withBusy, showView,
-    fmtNum, fmtPrice, fmtPct, fmtMoney, fmtCompact, fmtTs, fmtShortTs, fmtDate, fmtVolPts, fmtGreek,
+    fmtNum, fmtPrice, fmtPct, fmtMoney, fmtCompact, fmtTs, fmtShortTs, fmtDateUTC, fmtVolPts, fmtGreek,
     kpiCard, statPill, assetClassLabel,
   } = TP;
 
@@ -463,11 +463,11 @@
     const incoming = data && Array.isArray(data.expirations) && data.expirations.length ? data.expirations : null;
     const list = incoming || o.expirations || [];
     if (incoming) o.expirations = incoming.slice();
-    const selected = data && data.expiration ? fmtDate(data.expiration) : (o.expiration || '');
+    const selected = data && data.expiration ? fmtDateUTC(data.expiration) : (o.expiration || '');
     const seen = new Set();
     const opts = ['<option value="">Default expiry</option>'];
     list.forEach((ts) => {
-      const value = fmtDate(ts);
+      const value = fmtDateUTC(ts);
       if (!value || value === '—' || seen.has(value)) return;
       seen.add(value);
       const days = Math.max(0, Math.ceil((Number(ts) - Date.now()) / 86400000));
@@ -500,7 +500,7 @@
       const data = await api(url);
       if (o.reqKey !== key) return;
       o.data = data;
-      o.expiration = data && data.expiration ? fmtDate(data.expiration) : exp;
+      o.expiration = data && data.expiration ? fmtDateUTC(data.expiration) : exp;
       renderOptions();
     } catch (err) {
       if (o.reqKey !== key) return;
@@ -607,7 +607,7 @@
     if (meta) {
       meta.innerHTML = '<span class="chip chip-cyan">' + esc(clsLabel) + '</span> <span class="chip chip-muted">' + esc(srcLabel) + '</span>' +
         (d.delayed ? ' <span class="chip chip-paper">delayed</span>' : '') +
-        ' · ' + esc(d.underlying || o.current || '') + ' · Expiry ' + esc(fmtDate(d.expiration)) + ' · DTE ' + esc(fmtNum(d.dte, 0)) +
+        ' · ' + esc(d.underlying || o.current || '') + ' · Expiry ' + esc(fmtDateUTC(d.expiration)) + ' · DTE ' + esc(fmtNum(d.dte, 0)) +
         (d.data_ts ? ' · data ' + esc(fmtTs(d.data_ts)) : '');
     }
     const hasPcrOi = d.pcr_oi !== null && d.pcr_oi !== undefined;

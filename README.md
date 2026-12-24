@@ -88,8 +88,10 @@ read-only reconciliation with drift warnings, option affordability prefill, and 
 read-only smoke gate: `python scripts/deploy_smoke.py --base-url https://trader.innotel.tech`.
 It sends GET requests only and checks health, status, terminal summary, portfolio, read-only live
 overview/reconciliation, research promotions, and the new static UI markers. GitHub Actions
-(`.github/workflows/ci.yml`) runs tests, JS syntax checks, the browser check, and a local deploy
-smoke on every push/PR; a manual dispatch can run the same smoke against the deployed URL.
+(`.github/workflows/ci.yml`) runs tests, JS syntax checks, the browser check (in the
+America/New_York time zone, so expiry dates must show their UTC date), a local deploy smoke, and
+a Docker image build on every push/PR; a manual dispatch can run the same smoke against the
+deployed URL.
 
 Without `uv` on Windows: `.venv/Scripts/python.exe -m crypto_desk <command>`; on macOS/Linux:
 `.venv/bin/python -m crypto_desk <command>`.
