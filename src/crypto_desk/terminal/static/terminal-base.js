@@ -168,21 +168,21 @@
   function fmtTs(value) {
     const d = toDate(value);
     if (!d) return '—';
-    return MONTHS[d.getUTCMonth()] + ' ' + pad2(d.getUTCDate()) + ' ' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + ' UTC';
+    return MONTHS[d.getMonth()] + ' ' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
   }
   TP.fmtTs = fmtTs;
 
   function fmtShortTs(value) {
     const d = toDate(value);
     if (!d) return '—';
-    return pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()) + ' ' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes());
+    return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
   }
   TP.fmtShortTs = fmtShortTs;
 
   function fmtDate(value) {
     const d = toDate(value);
     if (!d) return '—';
-    return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate());
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
   }
   TP.fmtDate = fmtDate;
 
@@ -553,7 +553,7 @@
     const tick = () => {
       if (!clock) return;
       const now = new Date();
-      clock.textContent = pad2(now.getUTCHours()) + ':' + pad2(now.getUTCMinutes()) + ':' + pad2(now.getUTCSeconds()) + ' UTC';
+      clock.textContent = pad2(now.getHours()) + ':' + pad2(now.getMinutes()) + ':' + pad2(now.getSeconds());
     };
     tick();
     setInterval(tick, 1000);

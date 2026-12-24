@@ -718,8 +718,35 @@ class PublicProviders:
 
         try:
             return self._cached(f"md:opt_exp:{sym}", 3600.0, load, "marketdata.app")
-        except PublicDataError:
-            return []
+        except PublicDataError as exc:
+            md_error = str(exc)
+            try:
+                out = self._yahoo_option_expirations(sym)
+                self._mark_ok("marketdata.app")
+                return out
+            except PublicDataError:
+                self._mark_error("marketdata.app", md_error)
+                return []
+
+    def _yahoo_option_expirations(self, symbol: str) -> list[str]:
+        sym = str(symbol or "").strip().upper()
+
+        def load() -> list[str]:
+            path = f"/v7/finance/options/{urllib.parse.quote(sym)}"
+            base_payload = self._yahoo_options_get(path)
+            chain_root = base_payload.get("optionChain") if isinstance(base_payload, dict) else None
+            result = (chain_root.get("result") or [None])[0] if isinstance(chain_root, dict) else None
+            if not isinstance(result, dict):
+                raise PublicDataError("Yahoo options: no chain returned")
+            out: list[str] = []
+            for ts in (result.get("expirationDates") or []):
+                num_ts = _num(ts)
+                if num_ts is None:
+                    continue
+                out.append(_dt.datetime.fromtimestamp(int(num_ts), tz=_dt.timezone.utc).date().isoformat())
+            return sorted(set(out))
+
+        return self._cached(f"yf:opt_exp:{sym}", 3600.0, load, "yahoo")
 
     def stock_option_summary(self, symbol: str, expiration: str | None = None) -> dict[str, Any]:
         sym = str(symbol or "").strip().upper()
@@ -740,8 +767,11 @@ class PublicProviders:
         except PublicDataError as exc:
             md_error = str(exc)
             try:
-                return self._stock_option_summary_yahoo(sym, exp)
+                out = self._stock_option_summary_yahoo(sym, exp)
+                self._mark_ok("marketdata.app")
+                return out
             except PublicDataError as yexc:
+                self._mark_error("marketdata.app", md_error)
                 return summarize_stock_chain(sym, {}, source="marketdata.app") | {
                     "error": f"MarketData.app: {md_error}; Yahoo fallback: {yexc}"[:300]
                 }

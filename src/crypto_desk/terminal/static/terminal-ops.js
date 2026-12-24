@@ -221,8 +221,11 @@
     if (eligible) {
       return '<button class="btn btn-primary btn-sm" type="button" data-lab-promote="' + esc(model) + '">Promote to paper</button>';
     }
-    const failed = (gates || []).filter((g) => !g.passed).length;
-    return '<span class="badge badge-error" title="All holdout and walk-forward gates must pass">BLOCKED · ' + failed + ' gate(s)</span>';
+    const failedGates = (gates || []).filter((g) => !g.passed);
+    const failed = failedGates.length;
+    const detail = failedGates.map((g) => esc(g.label || g.key) + ' ' + esc(labGateValue(g)) + ' (need ' + esc(g.threshold || '') + ')').join('; ');
+    const title = 'All holdout and walk-forward gates must pass. Failing: ' + failedGates.map((g) => (g.label || g.key) + ' ' + labGateValue(g) + ' (need ' + (g.threshold || '') + ')').join('; ');
+    return '<span class="badge badge-error" title="' + esc(title) + '">BLOCKED · ' + (detail || (failed + ' gate(s)')) + '</span>';
   }
 
   function renderLabPromotion() {
