@@ -179,7 +179,7 @@ async function launchChrome(tempRoot) {
   const chrome = findChrome();
   const profileDir = path.join(tempRoot, 'chrome-profile');
   fs.mkdirSync(profileDir, { recursive: true });
-  const child = spawn(chrome, [
+  const args = [
     '--headless=new',
     '--remote-debugging-port=0',
     `--user-data-dir=${profileDir}`,
@@ -193,14 +193,31 @@ async function launchChrome(tempRoot) {
     '--disable-dev-shm-usage',
     '--window-size=1440,1000',
     'about:blank',
-  ], {
+  ];
+  // Ubuntu 24.04+ CI runners block the Chromium sandbox (no usable unprivileged user
+  // namespaces). This check loads only local test pages, so the sandbox can be off on Linux.
+  if (process.platform === 'linux') args.unshift('--no-sandbox');
+  const child = spawn(chrome, args, {
     cwd: ROOT,
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'pipe'],
     windowsHide: true,
   });
+  let stderr = '';
+  let spawnError = null;
+  child.stderr.on('data', (chunk) => {
+    stderr = `${stderr}${String(chunk)}`.slice(-2000);
+  });
+  child.once('error', (err) => { spawnError = err; });
+  const browserOutput = () => (stderr.trim() ? ` Browser output: ${stderr.trim()}` : '');
   const portFile = path.join(profileDir, 'DevToolsActivePort');
-  const deadline = Date.now() + 20000;
+  const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
+    if (spawnError) {
+      throw new Error(`Could not start headless browser: ${spawnError.message}`);
+    }
+    if (child.exitCode !== null) {
+      throw new Error(`Headless browser exited early (code ${child.exitCode}).${browserOutput()}`);
+    }
     if (fs.existsSync(portFile)) {
       const lines = fs.readFileSync(portFile, 'utf8').split(/\r?\n/).filter(Boolean);
       if (lines.length >= 2) {
@@ -212,7 +229,8 @@ async function launchChrome(tempRoot) {
     }
     await sleep(100);
   }
-  throw new Error('Headless browser did not expose a DevTools port.');
+  killTree(child);
+  throw new Error(`Headless browser did not expose a DevTools port.${browserOutput()}`);
 }
 
 async function runChecks(cdp, sessionId, baseUrl, token) {
