@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from dataclasses import replace
 
 import pytest
@@ -301,6 +302,41 @@ def test_stock_option_summary_falls_back_to_yahoo(monkeypatch):
     assert out["source"] == "yahoo_finance"
     assert out["spot"] == pytest.approx(100.0) and len(out["contracts"]) == 9
     assert any(p["id"] == "yahoo" and "option" in p["use"] for p in providers.status()["providers"])
+
+
+def test_stock_option_expirations_falls_back_to_yahoo(monkeypatch):
+    exp_s = (int(time.time()) // 86400 + 7) * 86400
+    payload = _yahoo_options_payload(exp_s)
+    providers = PublicProviders()
+
+    def reject_marketdata(url, **kwargs):
+        raise PublicDataError("HTTP 401 from api.marketdata.app")
+
+    monkeypatch.setattr(providers, "_fetch_json", reject_marketdata)
+    monkeypatch.setattr(providers, "_yahoo_options_get", lambda path, params=None: payload)
+    out = providers.stock_option_expirations("NVDA")
+    expected = sorted({
+        datetime.fromtimestamp(int(exp_s), tz=timezone.utc).date().isoformat(),
+        datetime.fromtimestamp(int(exp_s + 7 * 86400), tz=timezone.utc).date().isoformat(),
+    })
+    assert out == expected
+    assert "marketdata.app" not in providers.status()["last_errors"]
+
+
+def test_stock_option_expirations_keeps_marketdata_error_when_yahoo_fails(monkeypatch):
+    providers = PublicProviders()
+
+    def reject_marketdata(url, **kwargs):
+        raise PublicDataError("HTTP 401 from api.marketdata.app")
+
+    def reject_yahoo(path, params=None):
+        raise PublicDataError("HTTP 403 from query1.finance.yahoo.com")
+
+    monkeypatch.setattr(providers, "_fetch_json", reject_marketdata)
+    monkeypatch.setattr(providers, "_yahoo_options_get", reject_yahoo)
+    out = providers.stock_option_expirations("NVDA")
+    assert out == []
+    assert "marketdata.app" in providers.status()["last_errors"]
 
 
 def test_automation_rule_lifecycle_and_runs(settings, db):
