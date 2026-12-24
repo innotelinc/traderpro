@@ -41,7 +41,12 @@ jobs:
           DESK_REPORT_DIR: ${{ runner.temp }}/traderpro-reports
         run: |
           uv run desk init
-          uv run desk serve --port 8011 --no-automation > "$RUNNER_TEMP/desk-smoke.log" 2>&1 &
+          # Start the long-lived server from the venv, not with `uv run`: a background
+          # `uv run` holds the uv cache lock, so the setup-uv post step's
+          # `uv cache prune --ci` fails at the end of the job.
+          .venv/bin/desk serve --port 8011 --no-automation > "$RUNNER_TEMP/desk-smoke.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
           for i in $(seq 1 40); do
             if curl -fsS http://127.0.0.1:8011/healthz > /dev/null; then break; fi
             sleep 1
