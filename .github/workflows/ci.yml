@@ -9,6 +9,11 @@ on:
         description: Deployed URL for the read-only post-deploy smoke check
         required: false
         default: https://trader.innotel.tech
+      expiry_check:
+        description: Run the live options expiry browser check against the deployed URL (read-only, GET only)
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   test-and-smoke:
@@ -70,5 +75,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        if: github.event.inputs.expiry_check == 'true'
+        with:
+          node-version: "22"
+      - uses: browser-actions/setup-chrome@v1
+        id: chrome
+        if: github.event.inputs.expiry_check == 'true'
       - name: Run read-only post-deploy smoke check
         run: python scripts/deploy_smoke.py --base-url "${{ github.event.inputs.smoke_url }}"
+      - name: Run live options expiry browser check
+        if: github.event.inputs.expiry_check == 'true'
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: node scripts/live_expiry_check.mjs --base-url "${{ github.event.inputs.smoke_url }}"
