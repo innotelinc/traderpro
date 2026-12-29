@@ -361,7 +361,7 @@ def test_live_defined_risk_caps_daily_limits_cooldown_and_expiry(db):
     )
     gateway = live.PublicComGateway(env=env, transport=transport)
     state = live.LiveArmState()
-    state.arm(live.LIVE_ARM_PHRASE, gateway.readiness(), confirm_real_money=True)
+    state.arm(gateway.readiness(), confirm_real_money=True)
     limits = gateway.readiness()["live_limits"]
     assert limits["options_max_loss"] == pytest.approx(100.0)
 
@@ -426,7 +426,7 @@ def test_unknown_order_consumes_live_limits_and_raises_recent_missing_drift(tmp_
         transport=transport,
     )
     state = live.LiveArmState()
-    state.arm(live.LIVE_ARM_PHRASE, gateway.readiness(), confirm_real_money=True)
+    state.arm(gateway.readiness(), confirm_real_money=True)
     with pytest.raises(live.LiveOrderOutcomeUnknown):
         live.submit_live_order(db, state, gateway, {
             "symbol": "AAPL", "asset_class": "stock", "side": "buy", "quantity": 1,

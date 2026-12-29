@@ -23,6 +23,27 @@ def _num(value: Any) -> float | None:
     return out if math.isfinite(out) else None
 
 
+BUYING_POWER_BUFFER_PCT = 0.02
+BUYING_POWER_BUFFER_MIN = 0.25
+
+
+def usable_buying_power(buying_power: Any, cash: Any = None) -> tuple[float, float]:
+    """Return (usable buying power, safety buffer) for order sizing.
+
+    Public.com can require a little more than the order notional to cover initial
+    requirements. Sizing against 98% of buying power (at least $0.25, capped at 25%
+    of very small balances) keeps orders inside the broker requirement.
+    """
+    raw = _num(buying_power)
+    if raw is None:
+        raw = _num(cash)
+    raw = max(0.0, raw or 0.0)
+    if raw <= 0:
+        return 0.0, 0.0
+    reserve = min(max(raw * BUYING_POWER_BUFFER_PCT, BUYING_POWER_BUFFER_MIN), raw * 0.25)
+    return max(0.0, raw - reserve), reserve
+
+
 def _options_level_rank(level: Any) -> int:
     text = str(level or "").strip().upper()
     if not text:
@@ -232,7 +253,9 @@ def analyze_live_account(
         cash = _num(account.get("cash"))
         buying_power = _num(account.get("buying_power"))
         options_level = account.get("options_trading_level")
-        budget = max(0.0, buying_power if buying_power is not None else (cash or 0.0))
+        budget, bp_buffer = usable_buying_power(buying_power, cash)
+    else:
+        bp_buffer = 0.0
     cap = max(0.0, float(max_notional or 0.0))
     effective_ceiling = min(budget, cap) if cap > 0 else budget
 
@@ -283,7 +306,11 @@ def analyze_live_account(
             "key": "buying_power",
             "label": "Buying power",
             "status": "ok" if budget > 0 else "blocked",
-            "detail": f"${budget:,.2f} available (broker-reported). Cash ${cash if cash is not None else 0:,.2f} · equity ${equity if equity is not None else 0:,.2f}.",
+            "detail": (
+                f"${buying_power if buying_power is not None else 0:,.2f} broker-reported buying power; "
+                f"${budget:,.2f} usable after a ${bp_buffer:,.2f} safety buffer for broker initial requirements. "
+                f"Cash ${cash if cash is not None else 0:,.2f} · equity ${equity if equity is not None else 0:,.2f}."
+            ),
         })
         if cap > 0:
             binding = "buying power" if budget < cap else "server order cap"
@@ -291,7 +318,7 @@ def analyze_live_account(
                 "key": "order_ceiling",
                 "label": "Order ceiling",
                 "status": "ok",
-                "detail": f"One live order can use up to ${effective_ceiling:,.2f} (min of buying power and the ${cap:,.2f} server cap). Binding limit: {binding}.",
+                "detail": f"One live order can use up to ${effective_ceiling:,.2f} (min of usable buying power ${budget:,.2f} and the ${cap:,.2f} server cap). Binding limit: {binding}.",
             })
         rank = _options_level_rank(options_level)
         checks.append({
@@ -317,7 +344,7 @@ def analyze_live_account(
         })
         if options_level:
             notes.append(
-                f"One option contract costs 100x its per-share premium. With ${budget:,.2f} buying power, "
+                f"One option contract costs 100x its per-share premium. With ${budget:,.2f} usable buying power, "
                 f"only contracts at or below ${budget / 100.0:,.2f} per share fit one contract."
             )
         if budget <= 0:
@@ -328,6 +355,11 @@ def analyze_live_account(
                 f"The ${cap:,.2f} server cap is larger than buying power, so buying power is the practical limit."
                 if cap > budget else
                 f"Account equity is ${equity:,.2f} with ${cash if cash is not None else 0:,.2f} cash."
+            )
+        if bp_buffer > 0:
+            notes.append(
+                f"Sizing keeps a ${bp_buffer:,.2f} safety buffer below buying power because brokers can "
+                "require a little more than the order notional to cover initial requirements."
             )
         notes.append("Whole-unit sizing is shown for stocks and ETFs. Fractional quantities depend on broker support.")
 
@@ -409,6 +441,9 @@ def analyze_live_account(
         "account_error": account_error,
         "basis": {
             "equity": equity, "cash": cash, "buying_power": buying_power,
+            "usable_buying_power": round(budget, 2),
+            "buying_power_buffer": round(bp_buffer, 2),
+            "buying_power_buffer_pct": BUYING_POWER_BUFFER_PCT,
             "max_order_notional": cap, "effective_order_ceiling": round(effective_ceiling, 2),
             "options_level": options_level,
             "options_level_rank": _options_level_rank(options_level),
@@ -432,4 +467,4 @@ def analyze_live_account(
     }
 
 
-__all__ = ["analyze_live_account"]
+__all__ = ["analyze_live_account", "usable_buying_power"]

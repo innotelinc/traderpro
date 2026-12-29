@@ -15,11 +15,17 @@
     } catch (err) { /* storage can be blocked; keep in memory only */ }
   }
 
+  function readTradingMode() {
+    try { return localStorage.getItem('tp_trading_mode') === 'live' ? 'live' : 'paper'; } catch (err) { return 'paper'; }
+  }
+
   const state = {
     token: readToken(),
+    mode: readTradingMode(),
     summary: null,
     portfolio: null,
     overviewQuotes: null,
+    overviewLive: null,
     view: 'overview',
     marketPick: null,
     markets: {
@@ -445,8 +451,30 @@
     }
     const wa = s.write_access || {};
 
+    const mode = state.mode === 'live' ? 'live' : 'paper';
+    document.body.classList.toggle('mode-live', mode === 'live');
+    document.body.classList.toggle('mode-paper', mode === 'paper');
+    const paperBtn = $('#mode-paper-btn');
+    if (paperBtn) {
+      paperBtn.classList.toggle('active', mode === 'paper');
+      paperBtn.setAttribute('aria-pressed', mode === 'paper' ? 'true' : 'false');
+    }
+    const liveBtn = $('#mode-live-btn');
+    if (liveBtn) {
+      liveBtn.classList.toggle('active', mode === 'live');
+      liveBtn.setAttribute('aria-pressed', mode === 'live' ? 'true' : 'false');
+      liveBtn.classList.toggle('live-ready', !!(live.submit_unlocked && live.armed));
+    }
     const modeBadge = $('#mode-badge');
-    if (modeBadge) modeBadge.textContent = 'PAPER DEFAULT';
+    if (modeBadge) {
+      if (mode === 'live') {
+        modeBadge.textContent = live.armed ? 'LIVE MODE' : 'LIVE MODE · NOT ARMED';
+        modeBadge.className = 'badge ' + (live.armed ? 'badge-live' : 'badge-warn');
+      } else {
+        modeBadge.textContent = 'PAPER MODE';
+        modeBadge.className = 'badge badge-paper';
+      }
+    }
     const liveBadge = $('#live-badge');
     if (liveBadge) {
       if (live.armed && live.real_money) { liveBadge.textContent = 'LIVE ARMED'; liveBadge.className = 'badge badge-live'; }
@@ -456,7 +484,15 @@
       else { liveBadge.textContent = 'LIVE LOCKED'; liveBadge.className = 'badge badge-locked'; }
     }
     const sideMode = $('#side-mode');
-    if (sideMode) sideMode.textContent = paper.exists && paper.halted ? 'Paper (halted by risk)' : 'Paper simulator';
+    if (sideMode) {
+      if (mode === 'live') {
+        sideMode.textContent = 'Live · ' + (live.broker_label || 'broker') + (live.armed ? ' · armed' : ' · not armed');
+        sideMode.className = 'side-mode live';
+      } else {
+        sideMode.textContent = paper.exists && paper.halted ? 'Paper (halted by risk)' : 'Paper simulator';
+        sideMode.className = 'side-mode';
+      }
+    }
     const sideLive = $('#side-live');
     if (sideLive) {
       const base = live.mode_label || 'Live broker locked';

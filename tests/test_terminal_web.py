@@ -81,7 +81,7 @@ def test_static_terminal_assets_and_auth_gate(terminal_server):
     code, _, body = _request(base, "/api/terminal/watchlist", "POST", {"symbol": "AAPL", "asset_class": "stock"})
     assert code == 403 and "admin token" in body.lower()
 
-    code, _, body = _request(base, "/api/terminal/live/arm", "POST", {"phrase": "ARM LIVE TRADING"})
+    code, _, body = _request(base, "/api/terminal/live/arm", "POST", {"confirm_real_money": True})
     assert code == 403  # token gate is checked before the arm gate
 
 
@@ -345,7 +345,7 @@ def test_live_api_locked_with_no_environment_gates(terminal_server, monkeypatch)
     ):
         monkeypatch.delenv(name, raising=False)
 
-    code, _, body = _request(base, "/api/terminal/live/arm", "POST", {"phrase": "ARM LIVE TRADING"}, AUTH)
+    code, _, body = _request(base, "/api/terminal/live/arm", "POST", {"confirm_real_money": True}, AUTH)
     assert code == 403 and "PUBLIC_API_SECRET" in body
     code, _, body = _request(base, "/api/terminal/live/order", "POST", {
         "asset_class": "stock", "symbol": "AAPL", "side": "buy", "quantity": 1, "limit_price": 100,

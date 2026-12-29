@@ -317,7 +317,7 @@ class TerminalAPI:
                 "armed_until_iso": _iso(arm["armed_until"]) if arm.get("armed_until") else None,
                 "remaining_seconds": arm["remaining_seconds"],
                 "arm_ttl_seconds": arm["ttl_seconds"],
-                "arm_phrase": arm["arm_phrase"],
+                "unlock_method": "checkbox",
                 "paper_gateway": {
                     "active": True,
                     "label": "Sim order ticket + strategy paper loop",
@@ -1004,9 +1004,7 @@ class TerminalAPI:
     def arm_live(self, body: dict[str, Any]) -> dict[str, Any]:
         confirm = body.get("confirm_real_money") is True or body.get("confirmRealMoney") is True
         try:
-            self.arm_state.arm(
-                str(body.get("phrase") or ""), self.gateway.readiness(), confirm_real_money=confirm
-            )
+            self.arm_state.arm(self.gateway.readiness(), confirm_real_money=confirm)
         except live_mod.LiveTradingLocked as exc:
             raise ApiError(403, str(exc)) from exc
         except ValueError as exc:

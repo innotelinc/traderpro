@@ -227,7 +227,7 @@ def test_public_account_auto_selection_and_401_token_retry(db):
     gateway = live.PublicComGateway(env=_env(), transport=transport)
     # No PUBLIC_ACCOUNT_ID: first account is HIGH_YIELD, so broker picks the BROKERAGE account.
     armed = live.LiveArmState()
-    armed.arm(live.LIVE_ARM_PHRASE, gateway.readiness(), confirm_real_money=True)
+    armed.arm(gateway.readiness(), confirm_real_money=True)
     transport.reject_first_order = True
     result = live.submit_live_order(db, armed, gateway, {
         "symbol": "AAPL", "asset_class": "stock", "side": "buy", "quantity": 1, "limit_price": 100,
@@ -255,11 +255,10 @@ def test_public_live_arm_and_order_need_explicit_real_money_confirmation(db):
     readiness = gateway.readiness()
 
     with pytest.raises(ValueError) as excinfo:
-        state.arm(live.LIVE_ARM_PHRASE, readiness)
+        state.arm(readiness)
     assert "real-money confirmation" in str(excinfo.value)
-    with pytest.raises(ValueError):
-        state.arm("wrong phrase", readiness, confirm_real_money=True)
-    state.arm(live.LIVE_ARM_PHRASE, readiness, confirm_real_money=True)
+    # The checkbox confirmation is the only unlock action; no typed phrase is needed.
+    state.arm(readiness, confirm_real_money=True)
 
     with pytest.raises(ValueError) as excinfo:
         live.submit_live_order(db, state, gateway, {
@@ -317,7 +316,7 @@ def test_public_timeout_is_audited_unknown_and_warns_before_retry(db):
     transport = UnknownOutcomeTransport()
     gateway = live.PublicComGateway(env=_env(PUBLIC_ACCOUNT_ID="acct-broker"), transport=transport)
     state = live.LiveArmState()
-    state.arm(live.LIVE_ARM_PHRASE, gateway.readiness(), confirm_real_money=True)
+    state.arm(gateway.readiness(), confirm_real_money=True)
 
     with pytest.raises(live.LiveOrderOutcomeUnknown) as excinfo:
         live.submit_live_order(db, state, gateway, {
@@ -358,6 +357,30 @@ def _request(base: str, path: str, method: str = "GET", body: dict | None = None
         return exc.code, exc.read().decode("utf-8")
 
 
+def test_public_buy_order_precheck_uses_buying_power_buffer(db):
+    transport = FakePublicTransport()
+    gateway = live.PublicComGateway(env=_env(PUBLIC_ACCOUNT_ID="acct-broker"), transport=transport)
+    gateway.account_snapshot = lambda: {"buying_power": 20.0, "cash": 20.0}  # type: ignore[method-assign]
+    state = live.LiveArmState()
+    state.arm(gateway.readiness(), confirm_real_money=True)
+
+    # The old 0.000416 BTC order ($19.96) is blocked locally before it reaches Public.com.
+    with pytest.raises(ValueError, match="usable buying power"):
+        live.submit_live_order(db, state, gateway, {
+            "symbol": "BTC/USD", "asset_class": "crypto", "side": "buy", "quantity": 0.000416,
+            "limit_price": 47984.8, "confirm_real_money": True,
+        })
+    assert not [c for c in transport.calls if c[0] == "POST" and c[1].endswith("/order")]
+
+    # The buffered 0.000408 BTC order ($19.58) passes the pre-check and reaches the broker.
+    result = live.submit_live_order(db, state, gateway, {
+        "symbol": "BTC/USD", "asset_class": "crypto", "side": "buy", "quantity": 0.000408,
+        "limit_price": 47984.8, "confirm_real_money": True,
+    })
+    assert result["broker"] == "public" and result["real_money"] is True
+    assert result["order"]["symbol"] == "BTC/USD"
+
+
 def test_public_live_web_flow_arm_confirm_order_test_disarm(tmp_path, db):
     settings = replace(
         Settings(), data_dir=tmp_path / "data", report_dir=tmp_path / "reports",
@@ -394,14 +417,10 @@ def test_public_live_web_flow_arm_confirm_order_test_disarm(tmp_path, db):
         assert any(c["key"] == "credentials" and c["status"] == "ok" for c in first_live["analysis"]["checks"])
         assert SECRET not in body and "token-" not in body and "acct-broker" not in body
 
-        code, body = _request(base, "/api/terminal/live/arm", "POST", {"phrase": live.LIVE_ARM_PHRASE}, AUTH)
+        code, body = _request(base, "/api/terminal/live/arm", "POST", {}, AUTH)
         assert code == 400 and "real-money confirmation" in body
         code, body = _request(base, "/api/terminal/live/arm", "POST", {
-            "phrase": "wrong", "confirm_real_money": True,
-        }, AUTH)
-        assert code == 400 and "phrase mismatch" in body.lower()
-        code, body = _request(base, "/api/terminal/live/arm", "POST", {
-            "phrase": live.LIVE_ARM_PHRASE, "confirm_real_money": True,
+            "confirm_real_money": True,
         }, AUTH)
         assert code == 200
         armed = json.loads(body)["live"]
@@ -443,7 +462,7 @@ def test_public_live_web_flow_arm_confirm_order_test_disarm(tmp_path, db):
         assert overview["live"]["verified_with_credentials"] is True
         assert overview["live"]["credential_test"]["ok"] is True
         assert overview["account"]["buying_power"] == pytest.approx(5000.0)
-        assert overview["analysis"]["basis"]["effective_order_ceiling"] == pytest.approx(5000.0)
+        assert overview["analysis"]["basis"]["effective_order_ceiling"] == pytest.approx(4900.0)
         assert any(c["key"] == "credentials" and c["status"] == "ok" for c in overview["analysis"]["checks"])
         assert overview["audits"] and overview["audits"][0]["broker"] == "public"
         assert SECRET not in body and "token-" not in body and "acct-broker" not in body

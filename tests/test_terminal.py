@@ -765,8 +765,8 @@ def test_live_gateway_locked_until_gates_and_arm(db):
     assert calls == []
 
     with pytest.raises(ValueError):
-        arm_state.arm("wrong phrase", gateway.readiness())
-    armed = arm_state.arm(live.LIVE_ARM_PHRASE, gateway.readiness())
+        arm_state.arm(gateway.readiness())
+    armed = arm_state.arm(gateway.readiness(), confirm_real_money=True)
     assert armed["armed"] is True
 
     result = live.submit_live_order(db, arm_state, gateway, order)
@@ -809,8 +809,8 @@ def test_live_gateway_locked_until_gates_and_arm(db):
     gateway_live = live.AlpacaGateway(env=live_env, transport=transport)
     state_live = live.LiveArmState()
     with pytest.raises(ValueError):
-        state_live.arm(live.LIVE_ARM_PHRASE, gateway_live.readiness())
-    state_live.arm(live.LIVE_ARM_PHRASE, gateway_live.readiness(), confirm_real_money=True)
+        state_live.arm(gateway_live.readiness())
+    state_live.arm(gateway_live.readiness(), confirm_real_money=True)
     with pytest.raises(ValueError) as excinfo:
         live.submit_live_order(db, state_live, gateway_live, order)
     assert "explicit confirmation" in str(excinfo.value)

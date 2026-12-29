@@ -229,8 +229,10 @@ def test_live_account_analysis_small_account_and_option_budget():
     )
     basis = result["basis"]
     assert basis["options_level_rank"] == 3
-    assert basis["effective_order_ceiling"] == pytest.approx(20.0)
-    assert basis["max_option_premium_per_share"] == pytest.approx(0.2)
+    assert basis["effective_order_ceiling"] == pytest.approx(19.6)
+    assert basis["usable_buying_power"] == pytest.approx(19.6)
+    assert basis["buying_power_buffer"] == pytest.approx(0.4)
+    assert basis["max_option_premium_per_share"] == pytest.approx(0.196)
     checks = {c["key"]: c for c in result["checks"]}
     assert checks["credentials"]["status"] == "ok"
     assert checks["buying_power"]["status"] == "ok" and "$20.00" in checks["buying_power"]["detail"]
@@ -245,12 +247,12 @@ def test_live_account_analysis_small_account_and_option_budget():
     assert spcx["fits_whole_unit"] is False and spcx["whole_units"] == 0 and spcx["suggested_qty"] == 0
     assert spcx["source"] == "sniper" and spcx["whole_units"] == 0 and spcx["fits_whole_unit"] is False
     assert "NEEDS" not in spcx["reason"] and "x buying power" in spcx["reason"]
-    assert "7.8x" in spcx["reason"]  # 155.83 / 20 = 7.8x
+    assert "8.0x" in spcx["reason"]  # 155.83 / 19.60 usable = 8.0x
     ford = opps["F"]
     assert ford["fits_whole_unit"] is True and ford["whole_units"] == 1 and ford["estimated_cost"] == pytest.approx(12.5)
     btc = opps["BTC/USDT"]
-    assert btc["fits_whole_unit"] is True and btc["fractional_units"] == pytest.approx(0.0002)
-    assert btc["estimated_cost"] == pytest.approx(20.0)
+    assert btc["fits_whole_unit"] is True and btc["fractional_units"] == pytest.approx(0.000196)
+    assert btc["estimated_cost"] == pytest.approx(19.6)
     assert result["n_tracked"] == 3 and result["n_fitting"] == 2
     top = [o["symbol"] for o in result["opportunities"]]
     assert top.index("SPCX") == 2 and set(top[:2]) == {"F", "BTC/USDT"}
@@ -269,3 +271,19 @@ def test_live_account_analysis_small_account_and_option_budget():
         account, readiness={**readiness, "armed": True}, max_notional=5000.0,
     )
     assert {c["key"]: c for c in armed["checks"]}["session"]["status"] == "ok"
+
+
+def test_buying_power_buffer_covers_public_initial_requirement():
+    account = {"equity": 20.0, "cash": 20.0, "buying_power": 20.0}
+    result = live_analysis.analyze_live_account(
+        account, readiness={"submit_unlocked": True},
+        watchlist_quotes=[{"symbol": "BTC/USDT", "asset_class": "crypto", "price": 47984.8}],
+        max_notional=5000.0,
+    )
+    row = result["opportunities"][0]
+    assert result["basis"]["usable_buying_power"] == pytest.approx(19.6)
+    assert result["basis"]["buying_power_buffer"] == pytest.approx(0.4)
+    # The rejected 0.000416 BTC order ($19.96) now sizes down to fit with the buffer.
+    assert row["suggested_qty"] == pytest.approx(0.000408)
+    assert row["estimated_cost"] == pytest.approx(19.58, abs=0.01)
+    assert row["estimated_cost"] + 0.08 <= 20.0

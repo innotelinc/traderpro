@@ -976,6 +976,26 @@
     return live.broker_label || (live.broker === 'alpaca' ? 'Alpaca' : 'Public.com');
   }
 
+  function persistTradingMode(mode) {
+    try { localStorage.setItem('tp_trading_mode', mode); } catch (err) { /* storage can be blocked */ }
+  }
+
+  async function setTradingMode(mode, opts) {
+    const next = mode === 'live' ? 'live' : 'paper';
+    const options = opts || {};
+    state.mode = next;
+    persistTradingMode(next);
+    applyShell();
+    if (next === 'live') {
+      if (!options.keepView) showView('live');
+      if (!options.noModal && !liveIsArmed(liveState())) openLiveModal();
+    } else if (!options.keepView) {
+      if (state.view === 'live') showView('overview');
+      else if (state.view === 'overview') TP.refreshOverview().catch(() => {});
+    }
+  }
+  TP.setTradingMode = setTradingMode;
+
   function setLiveModalResult(text, kind) {
     const el = $('#live-modal-result');
     if (!el) return;
@@ -984,11 +1004,10 @@
 
   function syncLiveUnlockButton() {
     const live = liveState();
-    const phrase = $('#live-modal-phrase');
     const confirm = $('#live-modal-confirm');
     const btn = $('#live-modal-unlock-btn');
     if (!btn) return;
-    btn.disabled = !(live.submit_unlocked && phrase && confirm && confirm.checked && phrase.value.trim());
+    btn.disabled = !(live.submit_unlocked && confirm && confirm.checked);
   }
 
   function renderLiveModal() {
@@ -1019,17 +1038,12 @@
     }
     const policyEl = $('#live-modal-policy');
     if (policyEl) policyEl.textContent = live.order_policy || 'Limit orders only. Every armed attempt is audited.';
-    const phrase = $('#live-modal-phrase');
     const confirm = $('#live-modal-confirm');
     const confirmText = $('#live-modal-confirm-text');
     const armedBox = $('#live-modal-armed');
     const armedText = $('#live-modal-armed-text');
     const form = $('#live-modal-form');
     const unlocked = !!live.submit_unlocked;
-    if (phrase) {
-      phrase.disabled = !unlocked;
-      phrase.placeholder = 'Type "' + (live.arm_phrase || 'ARM LIVE TRADING') + '" exactly';
-    }
     if (confirm) confirm.disabled = !unlocked;
     if (confirmText) {
       if (live.broker === 'public') {
@@ -1059,14 +1073,12 @@
       try { await loadConnections(); } catch (err) { toast(err.message, 'err'); return; }
     }
     setLiveModalResult('', 'ok');
-    const phrase = $('#live-modal-phrase');
-    if (phrase) phrase.value = '';
     const confirm = $('#live-modal-confirm');
     if (confirm) confirm.checked = false;
     modal.hidden = false;
     renderLiveModal();
-    if (phrase && !phrase.disabled) {
-      setTimeout(() => { try { phrase.focus(); } catch (err) { /* ignore */ } }, 20);
+    if (confirm && !confirm.disabled) {
+      setTimeout(() => { try { confirm.focus(); } catch (err) { /* ignore */ } }, 20);
     }
   }
 
@@ -1078,20 +1090,17 @@
   async function onLiveUnlockSubmit(event) {
     event.preventDefault();
     const live = liveState();
-    const phraseEl = $('#live-modal-phrase');
     const confirmEl = $('#live-modal-confirm');
     const btn = $('#live-modal-unlock-btn');
     if (!live.submit_unlocked) {
       toast('Live routing is locked by server settings. Set the missing env vars first.', 'err');
       return;
     }
-    const phrase = phraseEl ? phraseEl.value : '';
-    if (!phrase.trim()) { toast('Type the arm phrase exactly.', 'err'); return; }
-    if (!(confirmEl && confirmEl.checked)) { toast('Tick the real-money confirmation box first.', 'err'); return; }
+    if (!(confirmEl && confirmEl.checked)) { toast('Tick the confirmation checkbox first.', 'err'); return; }
     let ok = false;
     await withBusy(btn, 'Unlocking…', async () => {
       try {
-        await api('/api/terminal/live/arm', { method: 'POST', body: { phrase: phrase, confirm_real_money: true } });
+        await api('/api/terminal/live/arm', { method: 'POST', body: { confirm_real_money: true } });
         ok = true;
       } catch (err) {
         setLiveModalResult(err.message, 'err');
@@ -1099,14 +1108,13 @@
       }
     });
     if (!ok) { renderLiveModal(); return; }
-    if (phraseEl) phraseEl.value = '';
     if (confirmEl) confirmEl.checked = false;
     closeLiveModal();
     setConnMsg('Live session armed. It expires automatically.', 'ok');
     toast('Live session armed. It expires automatically.', 'ok');
     await loadConnections().catch(() => {});
-    reloadSummary().catch(() => {});
-    if (state.view === 'live') loadLive().catch(() => {});
+    await reloadSummary().catch(() => {});
+    await setTradingMode('live', { noModal: true });
   }
 
   async function disarmLive(btn) {
@@ -1214,8 +1222,8 @@
     if (state.connections) state.connections.live = expired;
     if (state.summary && state.summary.live) {
       state.summary.live = expired;
-      applyShell();
     }
+    applyShell();
     if (state.live.overview) {
       if (state.live.overview.session) Object.assign(state.live.overview.session, { armed: false, armed_until: null, remaining_seconds: 0 });
       if (state.live.overview.live) Object.assign(state.live.overview.live, { armed: false, armed_until: null, remaining_seconds: 0 });
@@ -1338,6 +1346,10 @@
       if (event) event.preventDefault();
       openLiveModal();
     };
+    const paperModeBtn = $('#mode-paper-btn');
+    if (paperModeBtn) paperModeBtn.addEventListener('click', () => setTradingMode('paper'));
+    const liveModeBtn = $('#mode-live-btn');
+    if (liveModeBtn) liveModeBtn.addEventListener('click', () => setTradingMode('live'));
     const lvRefresh = $('#lv-refresh-btn');
     if (lvRefresh) lvRefresh.addEventListener('click', () => {
       withBusy(lvRefresh, 'Refreshing…', () => loadLive(true).catch((err) => toast(err.message, 'err')));
@@ -1378,8 +1390,6 @@
     if (liveModal) liveModal.addEventListener('click', (event) => { if (event.target === liveModal) closeLiveModal(); });
     const liveModalForm = $('#live-modal-form');
     if (liveModalForm) liveModalForm.addEventListener('submit', onLiveUnlockSubmit);
-    const modalPhrase = $('#live-modal-phrase');
-    if (modalPhrase) modalPhrase.addEventListener('input', syncLiveUnlockButton);
     const modalConfirm = $('#live-modal-confirm');
     if (modalConfirm) modalConfirm.addEventListener('change', syncLiveUnlockButton);
 
@@ -1500,7 +1510,7 @@
     setInterval(updateLiveCountdown, 1000);
 
     const initial = String(window.location.hash || '').replace('#', '');
-    const start = TP.viewNames.includes(initial) ? initial : 'overview';
+    const start = TP.viewNames.includes(initial) ? initial : (state.mode === 'live' ? 'live' : 'overview');
     reloadSummary()
       .then(() => showView(start))
       .catch((err) => {

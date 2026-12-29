@@ -14,9 +14,10 @@ served at `/` and the classic research dashboard at `/classic`. Write actions in
 need `DESK_ADMIN_TOKEN` because NPM forwards client headers. The live gateway defaults to
 Public.com (real money) and keeps Alpaca as an optional alternative. It stays locked unless
 `PUBLIC_API_SECRET` (optional `PUBLIC_ACCOUNT_ID`) or Alpaca keys are set, plus
-`DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS`; the operator then uses **Unlock live trading**,
-ticks the real-money confirmation box, and types the arm phrase. Every real-money order needs a
-second confirmation. The Public.com adapter has been verified against the live account with
+`DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS`; the operator then uses **Unlock live trading**
+and ticks the real-money confirmation checkbox. The topbar Paper/Live toggle switches the
+terminal between paper books and the live account. Every real-money order needs a second
+confirmation. The Public.com adapter has been verified against the live account with
 read-only snapshots and connection tests; the Alpaca adapter is mock-tested only. Optional
 Telegram variables are `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 
@@ -112,7 +113,7 @@ Use a GitHub PAT or SSH key with `repo` access for pushes. Do not commit tokens.
    `PUBLIC_API_SECRET`, `ALPACA_*`, and `DESK_LIVE_TRADING` unset unless you explicitly configure
    live routing. For Public.com live trading set `PUBLIC_API_SECRET` (server env only), optional
    `PUBLIC_ACCOUNT_ID`, and `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS`, then deploy and use
-   the **Unlock live trading** button with the real-money confirmation checkbox and arm phrase.
+   the **Unlock live trading** button with the real-money confirmation checkbox.
 7. Ports mapping: set `8797:8000` in Coolify. Do not also enable Coolify's own Traefik
    domain for this app; the host port is proxied by NPM.
 8. Deploy and watch logs for `Continuous paper loop started` and `TraderPro Terminal:
@@ -248,8 +249,7 @@ The paper loop regenerates the daily report each cycle, so `/report` has the cur
   checks. Automation rules never send live orders.
 - The live gateway (Public.com by default, Alpaca optional) is off unless the broker keys and
   `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS` are set, the operator ticks the real-money
-  confirmation box and arms the session with the exact phrase, and every real-money order gets a
-  second confirmation. It is limit-only, capped by `DESK_LIVE_MAX_NOTIONAL`, and every armed
+  confirmation checkbox to arm the session, and every real-money order gets a second confirmation. It is limit-only, capped by `DESK_LIVE_MAX_NOTIONAL`, and every armed
   attempt (including rejections) is audited. Public.com orders use real money. The Public.com
   adapter is verified against the live account with read-only snapshots and connection tests;
   the Alpaca adapter is mock-tested only. Leave those variables unset for paper-only operation.

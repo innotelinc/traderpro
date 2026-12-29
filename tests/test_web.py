@@ -170,7 +170,8 @@ def test_terminal_summary_and_live_status(running_server):
     assert code == 200
     live = json.loads(body)["live"]
     assert live["armed"] is False and live["submit_unlocked"] is False
-    assert live["arm_phrase"] == "ARM LIVE TRADING"
+    assert live["unlock_method"] == "checkbox"
+    assert "arm_phrase" not in live
 
     code, _, body = _get(f"{base}/api/terminal/research")
     assert code == 200

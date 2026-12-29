@@ -6,8 +6,8 @@ Safety gates (all required before any order can leave the server):
 2. Server env has DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS.
 3. Public.com is always a real-money brokerage. ALPACA_ENV is "live" for real-money orders
    or "paper" for Alpaca's paper endpoint.
-4. The operator arms the session in the terminal with the exact phrase. Real-money sessions
-   also need the explicit real-money confirmation checkbox on unlock and on every order.
+4. The operator arms the session in the terminal with the confirmation checkbox. Real-money
+   sessions also need the explicit real-money confirmation checkbox on every order.
 Orders are limit-only, audited in DuckDB, and never created by automation rules.
 
 Offline tests use mocked HTTP. A successful read-only connection test in the terminal is stored in
@@ -31,11 +31,11 @@ from typing import Any, Callable
 
 from ..db import Database
 from ..utils import json_dumps, new_id, stable_hash, utc_now_ms
+from .live_analysis import usable_buying_power
 from .universe import CRYPTO_SYMBOL_RE, OPTION_OCC_RE, STOCK_SYMBOL_RE
 
 LIVE_GATE_ENV = "DESK_LIVE_TRADING"
 LIVE_GATE_VALUE = "I_UNDERSTAND_REAL_ORDERS"
-LIVE_ARM_PHRASE = "ARM LIVE TRADING"
 ARM_TTL_SECONDS = 900
 ALPACA_BASES = {"paper": "https://paper-api.alpaca.markets", "live": "https://api.alpaca.markets"}
 PUBLIC_DEFAULT_BASE_URL = "https://api.public.com"
@@ -191,7 +191,7 @@ def _alpaca_readiness(source: Any) -> dict[str, Any]:
         "live_ready": real_money,
         "armed": False,
         "arm_ttl_seconds": ARM_TTL_SECONDS,
-        "arm_phrase": LIVE_ARM_PHRASE,
+        "unlock_method": "checkbox",
         "mode_label": mode_label,
         "reasons": reasons,
         **_limit_fields(live_limits(source)),
@@ -247,7 +247,7 @@ def _public_readiness(source: Any) -> dict[str, Any]:
         "live_ready": real_money,
         "armed": False,
         "arm_ttl_seconds": ARM_TTL_SECONDS,
-        "arm_phrase": LIVE_ARM_PHRASE,
+        "unlock_method": "checkbox",
         "mode_label": mode_label,
         "reasons": reasons,
         **_limit_fields(live_limits(source)),
@@ -311,13 +311,23 @@ class LiveArmState:
         self._armed_until = 0
         self._lock = threading.RLock()
 
-    def arm(self, phrase: str, readiness: dict[str, Any], *, confirm_real_money: bool = False) -> dict[str, Any]:
+    def arm(
+        self, phrase: Any = None, readiness: dict[str, Any] | None = None, *, confirm_real_money: bool = False
+    ) -> dict[str, Any]:
+        """Arm the live session. The confirmation checkbox is the only unlock action.
+
+        ``phrase`` is accepted only so older callers do not crash; it is ignored.
+        """
+        if isinstance(phrase, dict) and readiness is None:
+            readiness = phrase
+        if readiness is None:
+            readiness = {}
         if not readiness.get("submit_unlocked"):
             raise LiveTradingLocked("; ".join(readiness.get("reasons") or ["live gateway is locked"]))
-        if readiness.get("real_money") and confirm_real_money is not True:
-            raise ValueError("Tick the real-money confirmation box before unlocking live trading.")
-        if str(phrase or "").strip() != LIVE_ARM_PHRASE:
-            raise ValueError(f'Confirmation phrase mismatch. Type "{LIVE_ARM_PHRASE}" exactly.')
+        if confirm_real_money is not True:
+            if readiness.get("real_money"):
+                raise ValueError("Tick the real-money confirmation checkbox before unlocking live trading.")
+            raise ValueError("Tick the confirmation checkbox before unlocking live trading.")
         with self._lock:
             self._armed_until = int(self._now()) + self.ttl_seconds * 1000
             return self.state()
@@ -339,7 +349,6 @@ class LiveArmState:
                 "armed": armed,
                 "armed_until": self._armed_until if armed else None,
                 "ttl_seconds": self.ttl_seconds,
-                "arm_phrase": LIVE_ARM_PHRASE,
                 "remaining_seconds": max(0, int((self._armed_until - now) / 1000)) if armed else 0,
             }
 
@@ -1220,6 +1229,28 @@ def submit_live_order(
                         f"max loss {float(limits['options_max_loss']):,.2f}; "
                         "change DESK_LIVE_OPTIONS_MAX_LOSS on the server only if intended"
                     )
+        if side == "buy" and broker == "public":
+            # Local pre-check before the broker call: keep the same safety buffer used by sizing
+            # so an order is not sent only to be rejected for initial requirements.
+            snapshot_fn = getattr(gateway, "account_snapshot", None)
+            snapshot: dict[str, Any] | None = None
+            if callable(snapshot_fn):
+                try:
+                    candidate = snapshot_fn()
+                    snapshot = candidate if isinstance(candidate, dict) else None
+                except Exception:  # noqa: BLE001 - broker-side validation remains the fallback
+                    snapshot = None
+            if snapshot is not None and (
+                snapshot.get("buying_power") is not None or snapshot.get("cash") is not None
+            ):
+                usable, reserve = usable_buying_power(snapshot.get("buying_power"), snapshot.get("cash"))
+                if order_notional > usable + 1e-9:
+                    broker_bp = _num(snapshot.get("buying_power")) or _num(snapshot.get("cash")) or 0.0
+                    raise ValueError(
+                        f"order notional ${order_notional:,.2f} exceeds usable buying power ${usable:,.2f} "
+                        f"(broker buying power ${broker_bp:,.2f} minus a ${reserve:,.2f} safety buffer for "
+                        "initial requirements). Reduce quantity or add funds."
+                    )
         usage = live_usage_today(db, broker, mode=mode)
         if int(usage["orders_count"]) >= int(limits["max_orders_per_day"]):
             raise ValueError(
@@ -1308,7 +1339,6 @@ __all__ = [
     "ALPACA_BASES",
     "ARM_TTL_SECONDS",
     "AlpacaGateway",
-    "LIVE_ARM_PHRASE",
     "LIVE_GATE_ENV",
     "LIVE_GATE_VALUE",
     "LIVE_MAX_NOTIONAL_DEFAULT",

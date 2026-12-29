@@ -54,9 +54,10 @@ to Public.com (real money) and keeps Alpaca as an optional alternative. It stays
 server env gates are set (`PUBLIC_API_SECRET` plus optional `PUBLIC_ACCOUNT_ID` for Public.com;
 `ALPACA_API_KEY`, `ALPACA_API_SECRET`, `ALPACA_ENV` for Alpaca; `DESK_LIVE_BROKER=public|alpaca`
 to choose; `DESK_LIVE_TRADING=I_UNDERSTAND_REAL_ORDERS`) **and** the operator uses the
-**Unlock live trading** button, ticks the real-money confirmation box, and types the exact arm
-phrase (`ARM LIVE TRADING`, 15-minute TTL). Every real-money order needs a second explicit
-confirmation checkbox. Orders are limit-only with a server-side USD notional cap
+**Unlock live trading** button and ticks the real-money confirmation checkbox (15-minute TTL;
+no typed phrase). The topbar Paper/Live toggle switches the whole terminal between paper books
+and the live account. Every real-money order needs a second explicit confirmation checkbox.
+Order sizing keeps a 2% (minimum $0.25) buying-power buffer for broker initial requirements. Orders are limit-only with a server-side USD notional cap
 (`DESK_LIVE_MAX_NOTIONAL`, default 5000; options use a 100x multiplier). Every armed attempt,
 including validation rejections, is written to `execution_audit`. Automation rules cannot send
 live orders. Both live adapters were tested with mocked HTTP only; they were never verified
@@ -146,7 +147,7 @@ and recent feed errors instead of hiding them.
   only that rule's automation-origin orders. Automation previews also require a valid spread and
   a fresh quote and reject orders whose all-in debit would pass the cap.
 - **Live limit ticket** (Connections): enabled only when unlocked by env gates and armed with the
-  phrase. Real-money orders require a confirmation dialog. Server-side checks reject orders above
+  checkbox. Real-money orders require a confirmation dialog. Server-side checks reject orders above
   the notional cap, daily notional/order limits, per-symbol cooldown, and defined-risk option
   caps (short single-leg opens blocked, whole contracts only, expired OCC rejected, long option
   max loss capped). Live account analysis shows single-leg option premium per share/contract,

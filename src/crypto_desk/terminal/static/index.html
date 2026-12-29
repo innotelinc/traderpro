@@ -18,7 +18,11 @@
       </div>
     </div>
     <div class="topbar-center">
-      <span id="mode-badge" class="badge badge-paper">PAPER DEFAULT</span>
+      <div id="mode-toggle" class="mode-toggle" role="group" aria-label="Trading mode">
+        <button id="mode-paper-btn" class="mode-toggle-btn active" type="button" data-mode="paper" aria-pressed="true">Paper</button>
+        <button id="mode-live-btn" class="mode-toggle-btn" type="button" data-mode="live" aria-pressed="false">Live</button>
+      </div>
+      <span id="mode-badge" class="badge badge-paper">PAPER MODE</span>
       <span id="live-badge" class="badge badge-locked">LIVE LOCKED</span>
       <span class="status-dot" title="Market data comes from public feeds"><i></i><span>Public data</span></span>
     </div>
@@ -88,7 +92,7 @@
         <div>
           <div class="eyebrow">Command center</div>
           <h1>Trading overview</h1>
-          <p class="muted">Paper books, Sniper setups, market heat, and system state from public data.</p>
+          <p id="ov-subtitle" class="muted">Paper books, Sniper setups, market heat, and system state from public data.</p>
         </div>
         <div class="head-actions">
           <button id="ov-paper-btn" class="btn btn-ghost" type="button">Run paper cycle</button>
@@ -96,10 +100,10 @@
         </div>
       </div>
       <div class="kpi-grid">
-        <div class="kpi"><div class="kpi-label">Paper equity</div><div id="ov-equity" class="kpi-value">—</div><div id="ov-equity-sub" class="kpi-sub">Strategy + ticket books</div></div>
-        <div class="kpi"><div class="kpi-label">Day P&amp;L</div><div id="ov-daypnl" class="kpi-value">—</div><div id="ov-daypnl-sub" class="kpi-sub">Since UTC day start</div></div>
-        <div class="kpi"><div class="kpi-label">Exposure</div><div id="ov-exposure" class="kpi-value">—</div><div id="ov-exposure-sub" class="kpi-sub">Positions at mid</div></div>
-        <div class="kpi"><div class="kpi-label">Drawdown</div><div id="ov-drawdown" class="kpi-value">—</div><div id="ov-drawdown-sub" class="kpi-sub">From high-water mark</div></div>
+        <div class="kpi"><div id="ov-equity-label" class="kpi-label">Paper equity</div><div id="ov-equity" class="kpi-value">—</div><div id="ov-equity-sub" class="kpi-sub">Strategy + ticket books</div></div>
+        <div class="kpi"><div id="ov-daypnl-label" class="kpi-label">Day P&amp;L</div><div id="ov-daypnl" class="kpi-value">—</div><div id="ov-daypnl-sub" class="kpi-sub">Since UTC day start</div></div>
+        <div class="kpi"><div id="ov-exposure-label" class="kpi-label">Exposure</div><div id="ov-exposure" class="kpi-value">—</div><div id="ov-exposure-sub" class="kpi-sub">Positions at mid</div></div>
+        <div class="kpi"><div id="ov-drawdown-label" class="kpi-label">Drawdown</div><div id="ov-drawdown" class="kpi-value">—</div><div id="ov-drawdown-sub" class="kpi-sub">From high-water mark</div></div>
         <div class="kpi"><div class="kpi-label">Sniper setups</div><div id="ov-setups" class="kpi-value">—</div><div id="ov-setups-sub" class="kpi-sub">Eligible after filters</div></div>
         <div class="kpi"><div class="kpi-label">Automation</div><div id="ov-automation" class="kpi-value">—</div><div id="ov-automation-sub" class="kpi-sub">Enabled / total rules</div></div>
       </div>
@@ -717,7 +721,6 @@
       <form id="live-modal-form" class="stack">
         <div id="live-modal-reasons" class="fine-print warn"></div>
         <div id="live-modal-policy" class="fine-print"></div>
-        <div class="field"><label for="live-modal-phrase">Arm phrase</label><input id="live-modal-phrase" type="text" autocomplete="off" placeholder="Type ARM LIVE TRADING exactly"></div>
         <label class="live-confirm-check"><input id="live-modal-confirm" type="checkbox"><span id="live-modal-confirm-text">I understand this unlocks live order routing.</span></label>
         <div id="live-modal-result" class="meta-line"></div>
         <div class="btn-row">

@@ -14,10 +14,14 @@
       api('/api/terminal/summary'),
       api('/api/terminal/portfolio'),
       api('/api/terminal/quotes?asset_class=all').catch((err) => ({ quotes: [], errors: [{ symbol: '*', error: err.message }], as_of: null })),
+      state.mode === 'live'
+        ? api('/api/terminal/live/overview').catch((err) => ({ error: err.message, account: null, analysis: {} }))
+        : Promise.resolve(null),
     ]);
     state.summary = results[0];
     state.portfolio = results[1];
     state.overviewQuotes = results[2];
+    state.overviewLive = results[3];
     applyShell();
     renderOverview();
   }
@@ -39,9 +43,49 @@
     const wa = s.write_access || {};
     const risk = s.risk || {};
 
-    // headline KPIs: combined paper books topline (strategy paper + ticket)
+    // headline KPIs follow the global Paper/Live toggle
+    const mode = state.mode === 'live' ? 'live' : 'paper';
+    const labels = mode === 'live'
+      ? { eq: 'Live equity', pnl: 'Unrealized P&L', exp: 'Live exposure', dd: 'Buying power' }
+      : { eq: 'Paper equity', pnl: 'Day P&L', exp: 'Exposure', dd: 'Drawdown' };
+    const setLabel = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+    setLabel('#ov-equity-label', labels.eq);
+    setLabel('#ov-daypnl-label', labels.pnl);
+    setLabel('#ov-exposure-label', labels.exp);
+    setLabel('#ov-drawdown-label', labels.dd);
+    const subtitle = $('#ov-subtitle');
+    if (subtitle) {
+      subtitle.textContent = mode === 'live'
+        ? 'Live Public.com account, Sniper setups, market heat, and system state from public data.'
+        : 'Paper books, Sniper setups, market heat, and system state from public data.';
+    }
     const tk = pf.ticket || {};
-    if (p.exists || tk.exists) {
+    if (mode === 'live') {
+      const lo = state.overviewLive || {};
+      const liveState = state.live.overview || {};
+      const acct = lo.account || liveState.account || null;
+      const lv = lo.live || liveState.live || live;
+      const acctErr = lo.error || lo.account_error || liveState.account_error || 'Live account snapshot unavailable';
+      if (acct) {
+        const eq = num(acct.equity) || 0;
+        const pv = num(acct.positions_value) || 0;
+        const cash = num(acct.cash) || 0;
+        const bp = num(acct.buying_power);
+        const exp = eq > 0 ? pv / eq : null;
+        const positions = Array.isArray(acct.positions) ? acct.positions : [];
+        const upnl = positions.reduce((sum, pos) => sum + (num(pos.unrealized_gain) || 0), 0);
+        const broker = lv.broker_label || (lv.broker === 'alpaca' ? 'Alpaca' : 'Public.com');
+        setKpi('#ov-equity', fmtMoney(eq), '', '#ov-equity-sub', broker + ' · ' + (lv.armed ? 'session armed' : 'session not armed'));
+        setKpi('#ov-daypnl', fmtMoney(upnl, 2, true), upnl > 0 ? 'pos' : upnl < 0 ? 'neg' : '', '#ov-daypnl-sub', 'Unrealized on ' + positions.length + ' open position(s)');
+        setKpi('#ov-exposure', exp === null ? '—' : fmtPct(exp, 1, false), exp !== null && exp > 0.75 ? 'warn' : '', '#ov-exposure-sub', fmtMoney(pv) + ' positions · ' + fmtMoney(cash) + ' cash');
+        setKpi('#ov-drawdown', bp === null ? '—' : fmtMoney(bp), '', '#ov-drawdown-sub', 'Available for new live orders');
+      } else {
+        setKpi('#ov-equity', 'Unavailable', '', '#ov-equity-sub', acctErr);
+        setKpi('#ov-daypnl', '—', '', '#ov-daypnl-sub', 'Live account snapshot needed');
+        setKpi('#ov-exposure', '—', '', '#ov-exposure-sub', 'Live account snapshot needed');
+        setKpi('#ov-drawdown', '—', '', '#ov-drawdown-sub', 'Live account snapshot needed');
+      }
+    } else if (p.exists || tk.exists) {
       const paperEquity = num(p.equity) || 0;
       const ticketEquity = num(tk.equity) || 0;
       const totalEquity = paperEquity + ticketEquity;

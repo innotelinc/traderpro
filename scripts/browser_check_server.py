@@ -45,7 +45,7 @@ class CheckLiveGateway:
             "live_ready": True,
             "armed": False,
             "arm_ttl_seconds": live_mod.ARM_TTL_SECONDS,
-            "arm_phrase": live_mod.LIVE_ARM_PHRASE,
+            "unlock_method": "checkbox",
             "mode_label": "Public.com live (real money)",
             "reasons": [],
             "max_order_notional": 5000.0,

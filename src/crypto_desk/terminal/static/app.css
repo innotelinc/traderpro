@@ -74,6 +74,18 @@ code, .mono { font-family: var(--mono); }
 .brand-sub { color: var(--faint); font-size: 0.7rem; letter-spacing: 0.04em; margin-top: 1px; }
 .topbar-center { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; }
 .topbar-right { display: flex; align-items: center; gap: 0.65rem; }
+.mode-toggle { display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px; background: rgba(15, 26, 44, 0.9); border: 1px solid var(--line-strong); }
+.mode-toggle-btn {
+  border: 0; background: transparent; color: var(--muted); cursor: pointer;
+  font-size: 0.72rem; font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase;
+  padding: 0.34rem 0.72rem; border-radius: 7px; transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+}
+.mode-toggle-btn:hover { color: var(--text); }
+.mode-toggle-btn.active[data-mode="paper"] { background: var(--amber-soft); color: var(--amber); box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.35); }
+.mode-toggle-btn.active[data-mode="live"] { background: var(--red-soft); color: var(--red); box-shadow: inset 0 0 0 1px rgba(251, 113, 133, 0.45); }
+.mode-toggle-btn.live-ready::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 0.35rem; border-radius: 50%; background: var(--red); box-shadow: 0 0 7px var(--red); vertical-align: middle; }
+body.mode-live .topbar { border-bottom-color: rgba(251, 113, 133, 0.35); }
+body.mode-live .brand-mark { background: linear-gradient(135deg, #fda4af, #fb7185 45%, #f97316); box-shadow: 0 0 22px rgba(251, 113, 133, 0.35); }
 .clock { font-family: var(--mono); font-size: 0.8rem; color: var(--muted); white-space: nowrap; }
 .status-dot { display: inline-flex; align-items: center; gap: 0.35rem; color: var(--muted); font-size: 0.75rem; }
 .status-dot i { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); display: inline-block; }
@@ -103,6 +115,7 @@ code, .mono { font-family: var(--mono); }
 .sidebar-foot { border-top: 1px solid var(--line); padding-top: 0.9rem; }
 .foot-label { font-size: 0.65rem; letter-spacing: 0.14em; color: var(--faint); margin-bottom: 0.35rem; }
 .side-mode { font-size: 0.82rem; font-weight: 600; color: var(--amber); }
+.side-mode.live { color: var(--red); }
 .foot-muted { font-size: 0.74rem; color: var(--faint); margin-top: 0.15rem; }
 .foot-link { display: inline-block; margin-top: 0.7rem; font-size: 0.76rem; color: var(--muted); }
 .foot-link:hover { color: var(--cyan); }
